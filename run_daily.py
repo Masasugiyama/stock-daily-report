@@ -1,10 +1,10 @@
 import io
 import json
 import os
+import re
 import smtplib
 import urllib.parse
 from email.header import Header
-from email.mime.image import MIMEImage
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from email.utils import formataddr
@@ -16,6 +16,11 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import yfinance as yf
+
+REPO_OWNER = "Masasugiyama"
+REPO_NAME = "stock-daily-report"
+BRANCH = "main"
+CHARTS_DIR = "charts"
 
 
 def calc_rsi(series: pd.Series, period: int = 14) -> pd.Series:
@@ -76,6 +81,10 @@ def fetch_news(name: str, code: str, limit: int = 3) -> list[dict]:
     return items
 
 
+def safe_filename(ticker: str) -> str:
+    return re.sub(r"[^A-Za-z0-9._-]", "_", ticker) + ".png"
+
+
 def make_chart_png(ticker: str, name: str, df: pd.DataFrame) -> bytes:
     sub = df.tail(60).copy()
     fig, (ax1, ax2) = plt.subplots(
@@ -106,14 +115,15 @@ def make_chart_png(ticker: str, name: str, df: pd.DataFrame) -> bytes:
     return buf.read()
 
 
-def build_report() -> tuple[str, list[tuple[str, bytes]]]:
+def build_report() -> str:
+    os.makedirs(CHARTS_DIR, exist_ok=True)
+
     with open("watchlist.json", "r", encoding="utf-8") as f:
         watchlist = json.load(f)
 
     sections_html = []
-    images = []
 
-    for idx, item in enumerate(watchlist):
+    for item in watchlist:
         ticker = item["ticker"]
         code = item.get("code", ticker.replace(".T", ""))
         name = item.get("name", ticker)
@@ -156,9 +166,14 @@ def build_report() -> tuple[str, list[tuple[str, bytes]]]:
         last_vol_x = float(vol_ratio.iloc[-1]) if pd.notna(vol_ratio.iloc[-1]) else 0.0
 
         sig_label, sig_color = judge_signal(last_close, last_ma25, last_ma75, last_rsi)
-        cid = f"chart_{idx}"
+
+        filename = safe_filename(ticker)
+        filepath = os.path.join(CHARTS_DIR, filename)
         png_bytes = make_chart_png(ticker, name, df)
-        images.append((cid, png_bytes))
+        with open(filepath, "wb") as img_f:
+            img_f.write(png_bytes)
+
+        chart_url = f"https://raw.githubusercontent.com/{REPO_OWNER}/{REPO_NAME}/{BRANCH}/{CHARTS_DIR}/{filename}"
 
         news_items = fetch_news(name, code, limit=3)
         news_html = "".join(
@@ -183,7 +198,7 @@ def build_report() -> tuple[str, list[tuple[str, bytes]]]:
             出来高倍率: <b>{last_vol_x:.2f}x</b>
           </p>
           <div style="margin:12px 0;">
-            <img src="cid:{cid}" alt="{name} chart" width="640" style="display:block;max-width:100%;height:auto;border-radius:4px;" />
+            <img src="{chart_url}" alt="{name} chart" width="640" style="display:block;max-width:100%;height:auto;border-radius:4px;" />
           </div>
           <div style="font-size:12px;color:#374151;">
             <b>最新ニュース・IR関連（GoogleニュースRSS）</b>
@@ -201,30 +216,23 @@ def build_report() -> tuple[str, list[tuple[str, bytes]]]:
   </body>
 </html>
 """
-    return html_body, images
+    return html_body
 
 
-def send_email(subject: str, html_body: str, images: list[tuple[str, bytes]]) -> None:
+def send_email(subject: str, html_body: str) -> None:
     host = os.environ["SMTP_HOST"]
     port = int(os.environ.get("SMTP_PORT", "587"))
     user = os.environ["SMTP_USER"]
     password = os.environ["SMTP_PASSWORD"]
     to_addr = os.environ["NOTIFY_TO"]
 
-    msg = MIMEMultipart("related")
+    msg = MIMEMultipart("alternative")
     msg["Subject"] = Header(subject, "utf-8")
     msg["From"] = formataddr((str(Header("日次株価レポート", "utf-8")), user))
     msg["To"] = to_addr
 
-    html_part = MIMEText(html_body, "html", "utf-8")
-    msg.attach(html_part)
-
-    for cid, png_data in images:
-        img = MIMEImage(png_data, _subtype="png")
-        img.add_header("Content-ID", f"<{cid}>")
-        img.add_header("X-Attachment-Id", cid)
-        img.add_header("Content-Disposition", "inline", filename=f"{cid}.png")
-        msg.attach(img)
+    msg.attach(MIMEText("HTMLメールを表示できる環境でご確認ください。", "plain", "utf-8"))
+    msg.attach(MIMEText(html_body, "html", "utf-8"))
 
     with smtplib.SMTP(host, port, timeout=30) as server:
         server.starttls()
@@ -233,8 +241,8 @@ def send_email(subject: str, html_body: str, images: list[tuple[str, bytes]]) ->
 
 
 def main() -> None:
-    html_body, images = build_report()
-    send_email("日次 株価・チャート・ニュースレポート", html_body, images)
+    html_body = build_report()
+    send_email("日次 株価・チャート・ニュースレポート", html_body)
 
 
 if __name__ == "__main__":
