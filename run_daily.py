@@ -197,19 +197,47 @@ def fetch_all_tdnet_disclosures(codes: list[str]) -> dict[str, list[dict]]:
     return combined
 
 
-def fetch_news(name: str, code: str, limit: int = 3) -> list[dict]:
-    query = urllib.parse.quote(f"{name} OR {code}")
+def fetch_news(name: str, code: str, max_age_days: int = 3, limit: int = 3) -> list[dict]:
+    """直近 max_age_days 日以内のGoogleニュースRSS記事のみを取得する。"""
+    query = urllib.parse.quote(f'("{name}" OR {code}) when:{max_age_days}d')
     url = f"https://news.google.com/rss/search?q={query}&hl=ja&gl=JP&ceid=JP:ja"
-    feed = feedparser.parse(url)
+
+    try:
+        feed = feedparser.parse(url)
+    except Exception:
+        return []
+
+    now_utc = datetime.datetime.now(datetime.timezone.utc)
     items = []
-    for entry in feed.entries[:limit]:
+    seen_titles: set[str] = set()
+
+    for entry in feed.entries:
+        title = entry.get("title", "タイトルなし").strip()
+        if not title or title in seen_titles:
+            continue
+
+        pub_raw = entry.get("published", "")
+        if pub_raw:
+            try:
+                pub_dt = email.utils.parsedate_to_datetime(pub_raw)
+                if pub_dt.tzinfo is None:
+                    pub_dt = pub_dt.replace(tzinfo=datetime.timezone.utc)
+                if (now_utc - pub_dt).total_seconds() > max_age_days * 86400:
+                    continue
+            except Exception:
+                pass
+
+        seen_titles.add(title)
         items.append(
             {
-                "title": entry.get("title", "タイトルなし"),
+                "title": title,
                 "link": entry.get("link", ""),
-                "published": entry.get("published", "")[:16],
+                "published": pub_raw[:16],
             }
         )
+        if len(items) >= limit:
+            break
+
     return items
 
 
@@ -226,7 +254,7 @@ def _normalize_text(s: str) -> str:
 def fetch_ratings(name: str, code: str, max_age_days: int = 3, limit: int = 3) -> list[dict]:
     """直近の証券会社レーティング・目標株価ニュースを取得する（なければ空リスト）。"""
     kw = "レーティング OR レイティング OR 目標株価 OR 格上げ OR 格下げ OR 新規カバレッジ"
-    query = urllib.parse.quote(f'("{name}" OR {code}) ({kw})')
+    query = urllib.parse.quote(f'("{name}" OR {code}) ({kw}) when:{max_age_days}d')
     url = f"https://news.google.com/rss/search?q={query}&hl=ja&gl=JP&ceid=JP:ja"
 
     try:
@@ -247,7 +275,6 @@ def fetch_ratings(name: str, code: str, max_age_days: int = 3, limit: int = 3) -
         if not title or title in seen_titles:
             continue
 
-        # 公開日時が取得できる場合は直近 max_age_days 日以内に絞る
         pub_raw = entry.get("published", "")
         if pub_raw:
             try:
@@ -493,13 +520,13 @@ def build_report() -> tuple[str, str]:
         ratings = fetch_ratings(name, code, max_age_days=3, limit=3)
         ratings_html = format_ratings_html(ratings)
 
-        news_items = fetch_news(name, code, limit=3)
+        news_items = fetch_news(name, code, max_age_days=3, limit=3)
         news_html = (
             "".join(
                 f"<li><a href='{n['link']}'>{n['title']}</a> <small>({n['published']})</small></li>"
                 for n in news_items
             )
-            or "<li>直近ニュースなし</li>"
+            or "<li>直近3日以内のニュースなし</li>"
         )
 
         card_html = f"""
@@ -524,7 +551,7 @@ def build_report() -> tuple[str, str]:
             <img src="{chart_url}" alt="{name} chart" width="640" style="display:block;max-width:100%;height:auto;border-radius:4px;" />
           </div>
           <div style="font-size:12px;color:#374151;">
-            <b>最新ニュース・IR関連（GoogleニュースRSS）</b>
+            <b>最新ニュース・IR関連（GoogleニュースRSS・直近3日以内）</b>
             <ul style="margin:4px 0 0 18px;padding:0;">{news_html}</ul>
           </div>
         </div>
@@ -542,7 +569,6 @@ def build_report() -> tuple[str, str]:
         else:
             block_lines.append("・適時開示: なし")
 
-        # レーティングは発表があるときだけLINEにも追加（なければ空欄＝行なし）
         if ratings:
             for r in ratings[:2]:
                 block_lines.append(f"・レーティング: {r['title']}")
