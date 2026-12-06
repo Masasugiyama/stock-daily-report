@@ -1,3 +1,4 @@
+import datetime
 import io
 import json
 import os
@@ -12,6 +13,7 @@ from email.utils import formataddr
 
 import feedparser
 import matplotlib
+
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
@@ -35,12 +37,12 @@ def calc_rsi(series: pd.Series, period: int = 14) -> pd.Series:
     return 100 - (100 / (1 + rs))
 
 
-def arrow(diff: float) -> str:
-    if pd.isna(diff):
+def arrow(diff: float | None, threshold: float = 0.01) -> str:
+    if diff is None or pd.isna(diff):
         return "→"
-    if diff > 0.05:
+    if diff > threshold:
         return "↗"
-    if diff < -0.05:
+    if diff < -threshold:
         return "↘"
     return "→"
 
@@ -51,7 +53,7 @@ def judge_signal(
     ma75: float,
     rsi: float,
     margin_ratio: float | None = None,
-    margin_diff_1d: float | None = None,
+    margin_diff_prev: float | None = None,
 ) -> tuple[str, str]:
     div25 = ((close - ma25) / ma25) * 100 if pd.notna(ma25) and ma25 else 0.0
     uptrend = pd.notna(ma25) and pd.notna(ma75) and (ma25 >= ma75)
@@ -59,9 +61,9 @@ def judge_signal(
     if (pd.notna(rsi) and rsi >= 70) or div25 >= 10.0:
         return "利確・警戒", "#c62828"
 
-    # 信用倍率が極端に高い（例: 10倍超）または直近で大きく悪化している場合は慎重判定
-    heavy_margin = (margin_ratio is not None and margin_ratio >= 10.0) or (
-        margin_diff_1d is not None and margin_diff_1d >= 1.5
+    # 信用倍率が極端に高い（例: 20倍超）または前回比で大きく悪化している場合は慎重判定
+    heavy_margin = (margin_ratio is not None and margin_ratio >= 20.0) or (
+        margin_diff_prev is not None and margin_diff_prev >= 5.0
     )
 
     if uptrend and pd.notna(rsi) and rsi <= 45 and -3.0 <= div25 <= 1.5 and not heavy_margin:
@@ -73,17 +75,17 @@ def judge_signal(
 
 def pct_change_lookback(close_series: pd.Series, days: int) -> str:
     if len(close_series) <= days:
-        return "N/A"
+        return "—"
     prev_val = float(close_series.iloc[-(days + 1)])
     curr_val = float(close_series.iloc[-1])
     if prev_val == 0:
-        return "N/A"
+        return "—"
     pct = ((curr_val - prev_val) / prev_val) * 100
     return f"{pct:+.2f}%"
 
 
-def _parse_num(text: str) -> float | None:
-    cleaned = text.replace(",", "").replace("倍", "").replace("株", "").strip()
+def _parse_float(text: str) -> float | None:
+    cleaned = text.replace(",", "").replace("倍", "").replace("千株", "").strip()
     try:
         val = float(cleaned)
         return val if np.isfinite(val) else None
@@ -91,36 +93,94 @@ def _parse_num(text: str) -> float | None:
         return None
 
 
-def fetch_margin_ratio_kabutan(code: str) -> float | None:
-    """株探の銘柄ページから信用倍率を取得する（取得不可時はNone）。"""
+def _resolve_ref_date(mm_dd: str, ref_year: int | None = None) -> str:
+    """MM/DD 文字列から YYYY-MM-DD を推定する（未来日になりすぎる場合は前年扱い）。"""
+    today = datetime.date.today()
+    year = ref_year or today.year
+    try:
+        month, day = map(int, mm_dd.split("/"))
+        candidate = datetime.date(year, month, day)
+        if ref_year is None and (candidate - today).days > 30:
+            candidate = datetime.date(year - 1, month, day)
+        return candidate.isoformat()
+    except Exception:
+        return today.isoformat()
+
+
+def fetch_margin_table_kabutan(code: str) -> list[dict]:
+    """
+    株探の銘柄ページから週次信用残テーブル（日付・売り残・買い残・倍率）を抽出し、
+    基準日昇順のリストで返す。
+    各要素: {"ref_date": "2026-11-27", "label": "11/27", "sell": 3566.2, "buy": 49008.9, "ratio": 13.74}
+    """
     url = f"https://kabutan.jp/stock/?code={urllib.parse.quote(code)}"
     req = urllib.request.Request(
         url,
         headers={
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+            )
         },
     )
     try:
         with urllib.request.urlopen(req, timeout=15) as resp:
             html = resp.read().decode("utf-8", errors="ignore")
     except Exception:
-        return None
+        return []
 
-    # 「信用倍率」付近の数値パターンを抽出
-    patterns = [
-        r"信用倍率[^0-9\-]*([0-9]+(?:\.[0-9]+)?)\s*倍",
-        r"信用倍率.*?<td[^>]*>\s*([0-9]+(?:\.[0-9]+)?)",
-    ]
-    for pat in patterns:
-        m = re.search(pat, html, flags=re.S)
-        if m:
-            val = _parse_num(m.group(1))
-            if val is not None and 0 < val < 500:
-                return val
-    return None
+    # テーブル行単位で MM/DD と3つの数値（売り残・買い残・倍率）を抽出
+    rows: list[dict] = []
+    tr_matches = re.findall(r"<tr[^>]*>(.*?)</tr>", html, flags=re.S | re.I)
+
+    for tr in tr_matches:
+        cells = re.findall(r"<t[hd][^>]*>(.*?)</t[hd]>", tr, flags=re.S | re.I)
+        cleaned_cells = [re.sub(r"<[^>]+>", "", c).strip() for c in cells]
+        cleaned_cells = [re.sub(r"\s+", " ", c) for c in cleaned_cells if c != ""]
+
+        if len(cleaned_cells) < 4:
+            continue
+
+        date_match = re.fullmatch(r"(\d{1,2}/\d{1,2})", cleaned_cells[0])
+        if not date_match:
+            continue
+
+        mm_dd = date_match.group(1)
+        sell_val = _parse_float(cleaned_cells[1])
+        buy_val = _parse_float(cleaned_cells[2])
+        ratio_val = _parse_float(cleaned_cells[3])
+
+        if ratio_val is not None and ratio_val > 0:
+            ref_date = _resolve_ref_date(mm_dd)
+            rows.append(
+                {
+                    "ref_date": ref_date,
+                    "label": mm_dd,
+                    "sell": sell_val,
+                    "buy": buy_val,
+                    "ratio": ratio_val,
+                }
+            )
+
+    # 重複基準日を除去して日付昇順に整列
+    dedup: dict[str, dict] = {}
+    for r in rows:
+        dedup[r["ref_date"]] = r
+
+    sorted_rows = [dedup[k] for k in sorted(dedup.keys())]
+    return sorted_rows
 
 
-def load_margin_history() -> dict[str, list[dict]]:
+def load_margin_history() -> dict[str, dict]:
+    """
+    margin_history.json の構造:
+    {
+      "4519.T": {
+        "weekly": [{"ref_date": "...", "label": "11/27", "sell": ..., "buy": ..., "ratio": ...}],
+        "daily_checks": [{"checked_date": "2026-12-06", "ref_date": "2026-11-27", "ratio": 13.74}]
+      }
+    }
+    """
     if not os.path.exists(MARGIN_HISTORY_FILE):
         return {}
     try:
@@ -131,46 +191,115 @@ def load_margin_history() -> dict[str, list[dict]]:
         return {}
 
 
-def save_margin_history(history: dict[str, list[dict]]) -> None:
+def save_margin_history(history: dict[str, dict]) -> None:
     with open(MARGIN_HISTORY_FILE, "w", encoding="utf-8") as f:
         json.dump(history, f, ensure_ascii=False, indent=2)
 
 
+def _format_diff(curr: float | None, prev: float | None, prefix: str) -> tuple[str, float | None]:
+    if curr is None or prev is None:
+        return f"{prefix} —", None
+    diff = curr - prev
+    return f"{prefix} {diff:+.2f} {arrow(diff)}", diff
+
+
 def update_and_format_margin(
-    history: dict[str, list[dict]], ticker: str, code: str, trade_date: str
+    history: dict[str, dict], ticker: str, code: str, run_date: str
 ) -> tuple[str, float | None, float | None]:
-    """日次の信用倍率履歴を更新し、表示文字列・現在値・前日差を返す。"""
-    entries = history.get(ticker, [])
-    fetched = fetch_margin_ratio_kabutan(code)
+    record = history.get(ticker)
+    if not isinstance(record, dict):
+        record = {"weekly": [], "daily_checks": []}
 
-    if fetched is not None:
-        if entries and entries[-1].get("date") == trade_date:
-            entries[-1]["ratio"] = fetched
+    weekly_map: dict[str, dict] = {
+        item["ref_date"]: item for item in record.get("weekly", []) if isinstance(item, dict) and "ref_date" in item
+    }
+
+    fetched_rows = fetch_margin_table_kabutan(code)
+    for row in fetched_rows:
+        weekly_map[row["ref_date"]] = row
+
+    weekly_list = [weekly_map[k] for k in sorted(weekly_map.keys())][-24:]
+
+    daily_checks: list[dict] = [
+        item for item in record.get("daily_checks", []) if isinstance(item, dict) and "checked_date" in item
+    ]
+
+    if weekly_list:
+        latest_week = weekly_list[-1]
+        latest_ratio = float(latest_week["ratio"])
+        ref_date_str = latest_week.get("label") or latest_week["ref_date"][5:].replace("-", "/")
+
+        if daily_checks and daily_checks[-1]["checked_date"] == run_date:
+            daily_checks[-1] = {
+                "checked_date": run_date,
+                "ref_date": latest_week["ref_date"],
+                "ratio": latest_ratio,
+            }
         else:
-            entries.append({"date": trade_date, "ratio": fetched})
-        # 直近30件まで保持
-        entries = entries[-30:]
-        history[ticker] = entries
+            daily_checks.append(
+                {
+                    "checked_date": run_date,
+                    "ref_date": latest_week["ref_date"],
+                    "ratio": latest_ratio,
+                }
+            )
+        daily_checks = daily_checks[-30:]
 
-    if not entries:
-        return "信用倍率: N/A（取得対象外/取得待ち）", None, None
+        record["weekly"] = weekly_list
+        record["daily_checks"] = daily_checks
+        history[ticker] = record
 
-    latest_val = float(entries[-1]["ratio"])
-    diff_1d_str = "前日比 N/A"
-    diff_1d_num: float | None = None
-    if len(entries) >= 2:
-        prev_1d = float(entries[-2]["ratio"])
-        diff_1d_num = latest_val - prev_1d
-        diff_1d_str = f"前日比 {diff_1d_num:+.2f}倍 {arrow(diff_1d_num)}"
+        # 1. 前日比（直近の日次チェック履歴と比較）
+        if len(daily_checks) >= 2:
+            prev_1d_ratio = float(daily_checks[-2]["ratio"])
+            d1_str, _ = _format_diff(latest_ratio, prev_1d_ratio, "前日比")
+        else:
+            d1_str, _ = "前日比 —", None
 
-    diff_1w_str = "1週前比 N/A"
-    if len(entries) >= 6:
-        prev_1w = float(entries[-6]["ratio"])
-        diff_1w_num = latest_val - prev_1w
-        diff_1w_str = f"1週前比 {diff_1w_num:+.2f}倍 {arrow(diff_1w_num)}"
+        # 2. 前回比（週次データの1つ前と比較）
+        if len(weekly_list) >= 2:
+            prev_week_ratio = float(weekly_list[-2]["ratio"])
+            prev_str, diff_prev = _format_diff(latest_ratio, prev_week_ratio, "前回比")
+        else:
+            prev_str, diff_prev = "前回比 —", None
 
-    text = f"信用倍率: <b>{latest_val:.2f}倍</b>（{diff_1d_str} / {diff_1w_str}）"
-    return text, latest_val, diff_1d_num
+        # 3. 1か月前比（基準日が約25〜35日前、または4〜5週前の週次データと比較）
+        latest_dt = datetime.date.fromisoformat(latest_week["ref_date"])
+        month_candidate = None
+        for item in reversed(weekly_list[:-1]):
+            item_dt = datetime.date.fromisoformat(item["ref_date"])
+            if (latest_dt - item_dt).days >= 25:
+                month_candidate = item
+                break
+        if month_candidate is None and len(weekly_list) >= 5:
+            month_candidate = weekly_list[-5]
+
+        if month_candidate is not None:
+            m1_str, _ = _format_diff(latest_ratio, float(month_candidate["ratio"]), "1か月前比")
+        else:
+            m1_str = "1か月前比 —"
+
+        sell_val = latest_week.get("sell")
+        buy_val = latest_week.get("buy")
+        残高_parts = []
+        if sell_val is not None:
+            残高_parts.append(f"売り残 {sell_val:,.1f}千株")
+        if buy_val is not None:
+            残高_parts.append(f"買い残 {buy_val:,.1f}千株")
+        残高_text = f"（{' / '.join(残高_parts)}）" if 残高_parts else ""
+
+        html_text = (
+            f"信用倍率: <b>{latest_ratio:.2f}倍</b> "
+            f"<small>[基準日: {ref_date_str}]</small>{残高_text} ｜ "
+            f"{d1_str} / {prev_str} / {m1_str}"
+        )
+        return html_text, latest_ratio, diff_prev
+
+    # まだデータが取得できていない場合も N/A ではなく準備中表記にする
+    record["weekly"] = weekly_list
+    record["daily_checks"] = daily_checks
+    history[ticker] = record
+    return "信用倍率: 集計中（前日比 — / 前回比 — / 1か月前比 —）", None, None
 
 
 def fetch_news(name: str, code: str, limit: int = 3) -> list[dict]:
@@ -179,11 +308,13 @@ def fetch_news(name: str, code: str, limit: int = 3) -> list[dict]:
     feed = feedparser.parse(url)
     items = []
     for entry in feed.entries[:limit]:
-        items.append({
-            "title": entry.get("title", "タイトルなし"),
-            "link": entry.get("link", ""),
-            "published": entry.get("published", "")[:16],
-        })
+        items.append(
+            {
+                "title": entry.get("title", "タイトルなし"),
+                "link": entry.get("link", ""),
+                "published": entry.get("published", "")[:16],
+            }
+        )
     return items
 
 
@@ -224,6 +355,7 @@ def make_chart_png(ticker: str, name: str, df: pd.DataFrame) -> bytes:
 def build_report() -> str:
     os.makedirs(CHARTS_DIR, exist_ok=True)
     margin_history = load_margin_history()
+    run_date = datetime.date.today().isoformat()
 
     with open("watchlist.json", "r", encoding="utf-8") as f:
         watchlist = json.load(f)
@@ -245,7 +377,6 @@ def build_report() -> str:
 
         close = df["Close"].dropna()
         vol = df["Volume"].dropna()
-        trade_date = str(close.index[-1])[:10]
 
         ma25 = close.rolling(25).mean()
         ma75 = close.rolling(75).mean()
@@ -273,11 +404,11 @@ def build_report() -> str:
         last_ma75 = float(ma75.iloc[-1])
         last_vol_x = float(vol_ratio.iloc[-1]) if pd.notna(vol_ratio.iloc[-1]) else 0.0
 
-        margin_html, margin_val, margin_diff_1d = update_and_format_margin(
-            margin_history, ticker, code, trade_date
+        margin_html, margin_val, margin_diff_prev = update_and_format_margin(
+            margin_history, ticker, code, run_date
         )
         sig_label, sig_color = judge_signal(
-            last_close, last_ma25, last_ma75, last_rsi, margin_val, margin_diff_1d
+            last_close, last_ma25, last_ma75, last_rsi, margin_val, margin_diff_prev
         )
 
         filename = safe_filename(ticker)
@@ -286,13 +417,18 @@ def build_report() -> str:
         with open(filepath, "wb") as img_f:
             img_f.write(png_bytes)
 
-        chart_url = f"https://raw.githubusercontent.com/{REPO_OWNER}/{REPO_NAME}/{BRANCH}/{CHARTS_DIR}/{filename}"
+        chart_url = (
+            f"https://raw.githubusercontent.com/{REPO_OWNER}/{REPO_NAME}/{BRANCH}/{CHARTS_DIR}/{filename}"
+        )
 
         news_items = fetch_news(name, code, limit=3)
-        news_html = "".join(
-            f"<li><a href='{n['link']}'>{n['title']}</a> <small>({n['published']})</small></li>"
-            for n in news_items
-        ) or "<li>直近ニュースなし</li>"
+        news_html = (
+            "".join(
+                f"<li><a href='{n['link']}'>{n['title']}</a> <small>({n['published']})</small></li>"
+                for n in news_items
+            )
+            or "<li>直近ニュースなし</li>"
+        )
 
         card_html = f"""
         <div style="border:1px solid #d1d5db;border-radius:8px;padding:14px;margin-bottom:18px;font-family:sans-serif;">
