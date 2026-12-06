@@ -1,79 +1,239 @@
+import io
 import json
 import os
 import smtplib
+import urllib.parse
+from email.mime.image import MIMEImage
+from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
-from email.utils import formataddr
+
+import feedparser
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import numpy as np
 import pandas as pd
 import yfinance as yf
 
 
-def calc_rsi(close: pd.Series, period: int = 14) -> float:
-    delta = close.diff()
-    gain = delta.clip(lower=0).rolling(period).mean()
-    loss = (-delta.clip(upper=0)).rolling(period).mean()
-    rs = gain / loss.replace(0, pd.NA)
-    rsi = 100 - (100 / (1 + rs))
-    val = rsi.iloc[-1]
-    return round(float(val), 1) if pd.notna(val) else float("nan")
+def calc_rsi(series: pd.Series, period: int = 14) -> pd.Series:
+    delta = series.diff()
+    gain = delta.where(delta > 0, 0.0)
+    loss = -delta.where(delta < 0, 0.0)
+    avg_gain = gain.ewm(alpha=1 / period, min_periods=period, adjust=False).mean()
+    avg_loss = loss.ewm(alpha=1 / period, min_periods=period, adjust=False).mean()
+    rs = avg_gain / avg_loss.replace(0, np.nan)
+    return 100 - (100 / (1 + rs))
 
 
-def analyze_ticker(ticker: str, name: str) -> str:
-    df = yf.download(ticker, period="6mo", interval="1d", progress=False, auto_adjust=True)
-    if df.empty or len(df) < 26:
-        return f"[{name} ({ticker})] データ取得失敗または不足"
+def arrow(diff: float) -> str:
+    if pd.isna(diff):
+        return "→"
+    if diff > 0.05:
+        return "↗"
+    if diff < -0.05:
+        return "↘"
+    return "→"
 
-    close = df["Close"].squeeze()
-    volume = df["Volume"].squeeze()
 
-    latest_close = float(close.iloc[-1])
-    prev_close = float(close.iloc[-2])
-    pct_change = ((latest_close - prev_close) / prev_close) * 100
+def judge_signal(close: float, ma25: float, ma75: float, rsi: float) -> tuple[str, str]:
+    div25 = ((close - ma25) / ma25) * 100 if pd.notna(ma25) and ma25 else 0.0
+    uptrend = pd.notna(ma25) and pd.notna(ma75) and (ma25 >= ma75)
 
-    ma25 = float(close.rolling(25).mean().iloc[-1])
-    ma75_series = close.rolling(75).mean()
-    ma75 = float(ma75_series.iloc[-1]) if pd.notna(ma75_series.iloc[-1]) else None
+    if pd.notna(rsi) and rsi >= 70 or div25 >= 10.0:
+        return "利確・警戒", "#c62828"
+    if uptrend and pd.notna(rsi) and rsi <= 45 and -3.0 <= div25 <= 1.5:
+        return "押し目買い検討", "#1565c0"
+    if uptrend:
+        return "ホールド（上昇基調）", "#2e7d32"
+    return "様子見（調整・トレンド確認）", "#6a1b9a"
 
-    diff_ma25 = ((latest_close - ma25) / ma25) * 100
-    rsi14 = calc_rsi(close, 14)
 
-    vol_latest = float(volume.iloc[-1])
-    vol_avg20 = float(volume.rolling(20).mean().iloc[-1])
-    vol_ratio = (vol_latest / vol_avg20) if vol_avg20 > 0 else 0.0
+def pct_change_lookback(close_series: pd.Series, days: int) -> str:
+    if len(close_series) <= days:
+        return "N/A"
+    prev_val = float(close_series.iloc[-(days + 1)])
+    curr_val = float(close_series.iloc[-1])
+    if prev_val == 0:
+        return "N/A"
+    pct = ((curr_val - prev_val) / prev_val) * 100
+    return f"{pct:+.2f}%"
 
-    ma75_str = f"{ma75:.2f}" if ma75 is not None else "N/A"
-    return (
-        f"■ {name} ({ticker})\n"
-        f"  終値: {latest_close:.2f} ({pct_change:+.2f}%) | RSI(14): {rsi14}\n"
-        f"  25日線: {ma25:.2f} (乖離 {diff_ma25:+.2f}%) | 75日線: {ma75_str}\n"
-        f"  出来高倍率(対20日平均): {vol_ratio:.2f}x"
+
+def fetch_news(name: str, code: str, limit: int = 3) -> list[dict]:
+    query = urllib.parse.quote(f"{name} OR {code}")
+    url = f"https://news.google.com/rss/search?q={query}&hl=ja&gl=JP&ceid=JP:ja"
+    feed = feedparser.parse(url)
+    items = []
+    for entry in feed.entries[:limit]:
+        items.append({
+            "title": entry.get("title", "タイトルなし"),
+            "link": entry.get("link", ""),
+            "published": entry.get("published", "")[:16],
+        })
+    return items
+
+
+def make_chart_png(ticker: str, name: str, df: pd.DataFrame) -> bytes:
+    sub = df.tail(60).copy()
+    fig, (ax1, ax2) = plt.subplots(
+        2, 1, figsize=(7.2, 4.4), sharex=True, gridspec_kw={"height_ratios": [3, 1]}
     )
+    plt.rcParams["font.sans-serif"] = "DejaVu Sans"
+
+    ax1.plot(sub.index, sub["Close"], label="Close", linewidth=1.8, color="#111827")
+    ax1.plot(sub.index, sub["MA25"], label="MA25", linewidth=1.2, linestyle="--", color="#2563eb")
+    ax1.plot(sub.index, sub["MA75"], label="MA75", linewidth=1.2, linestyle=":", color="#d97706")
+    ax1.set_title(f"{name} ({ticker}) - 60D Trend & RSI", fontsize=10)
+    ax1.legend(loc="upper left", fontsize=8)
+    ax1.grid(True, alpha=0.3)
+
+    ax2.plot(sub.index, sub["RSI"], label="RSI(14)", linewidth=1.3, color="#7c3aed")
+    ax2.axhline(70, color="#dc2626", linestyle="--", linewidth=0.8, alpha=0.7)
+    ax2.axhline(30, color="#059669", linestyle="--", linewidth=0.8, alpha=0.7)
+    ax2.set_ylim(0, 100)
+    ax2.grid(True, alpha=0.3)
+
+    fig.autofmt_xdate()
+    plt.tight_layout()
+
+    buf = io.BytesIO()
+    plt.savefig(buf, format="png", dpi=130)
+    plt.close(fig)
+    buf.seek(0)
+    return buf.read()
 
 
-def send_email(subject: str, body: str) -> None:
-    smtp_host = os.environ["SMTP_HOST"]
-    smtp_port = int(os.environ.get("SMTP_PORT", "587"))
-    smtp_user = os.environ["SMTP_USER"]
-    smtp_password = os.environ["SMTP_PASSWORD"]
+def build_report() -> tuple[str, list[tuple[str, bytes]]]:
+    with open("watchlist.json", "r", encoding="utf-8") as f:
+        watchlist = json.load(f)
+
+    sections_html = []
+    images = []
+
+    for idx, item in enumerate(watchlist):
+        ticker = item["ticker"]
+        code = item.get("code", ticker.replace(".T", ""))
+        name = item.get("name", ticker)
+
+        df = yf.download(ticker, period="6mo", interval="1d", progress=False, auto_adjust=True)
+        if isinstance(df.columns, pd.MultiIndex):
+            df.columns = df.columns.get_level_values(0)
+
+        if df.empty or len(df) < 30:
+            sections_html.append(f"<p><b>{name} ({ticker})</b>: データ取得に失敗しました。</p>")
+            continue
+
+        close = df["Close"].dropna()
+        vol = df["Volume"].dropna()
+
+        ma25 = close.rolling(25).mean()
+        ma75 = close.rolling(75).mean()
+        rsi = calc_rsi(close, 14)
+        div25 = ((close - ma25) / ma25) * 100
+        vol_ratio = vol / vol.rolling(20).mean()
+
+        df["MA25"] = ma25
+        df["MA75"] = ma75
+        df["RSI"] = rsi
+
+        last_close = float(close.iloc[-1])
+        prev_close = float(close.iloc[-2])
+        day_pct = ((last_close - prev_close) / prev_close) * 100
+        w1_pct = pct_change_lookback(close, 5)
+        m1_pct = pct_change_lookback(close, 21)
+
+        last_rsi = float(rsi.iloc[-1])
+        rsi_diff = float(rsi.iloc[-1] - rsi.iloc[-2])
+
+        last_div25 = float(div25.iloc[-1])
+        div_diff = float(div25.iloc[-1] - div25.iloc[-2])
+
+        last_ma25 = float(ma25.iloc[-1])
+        last_ma75 = float(ma75.iloc[-1])
+        last_vol_x = float(vol_ratio.iloc[-1]) if pd.notna(vol_ratio.iloc[-1]) else 0.0
+
+        sig_label, sig_color = judge_signal(last_close, last_ma25, last_ma75, last_rsi)
+        cid = f"chart_{idx}"
+        png_bytes = make_chart_png(ticker, name, df)
+        images.append((cid, png_bytes))
+
+        news_items = fetch_news(name, code, limit=3)
+        news_html = "".join(
+            f"<li><a href='{n['link']}'>{n['title']}</a> <small>({n['published']})</small></li>"
+            for n in news_items
+        ) or "<li>直近ニュースなし</li>"
+
+        card_html = f"""
+        <div style="border:1px solid #d1d5db;border-radius:8px;padding:14px;margin-bottom:18px;font-family:sans-serif;">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+            <h3 style="margin:0;font-size:16px;">■ {name} ({ticker})</h3>
+            <span style="background:{sig_color};color:#fff;padding:3px 10px;border-radius:12px;font-size:12px;font-weight:bold;">
+              {sig_label}
+            </span>
+          </div>
+          <p style="margin:4px 0;font-size:14px;">
+            <b>終値: {last_close:,.2f}</b>（前日比: <b>{day_pct:+.2f}%</b> / 1週比: <b>{w1_pct}</b> / 1か月比: <b>{m1_pct}</b>）
+          </p>
+          <p style="margin:4px 0;font-size:13px;color:#374151;">
+            RSI(14): <b>{last_rsi:.1f}</b> {arrow(rsi_diff)}（前日差 {rsi_diff:+.1f}）｜
+            25日線乖離: <b>{last_div25:+.2f}%</b> {arrow(div_diff)}（25日線 {last_ma25:,.1f} / 75日線 {last_ma75:,.1f}）｜
+            出来高倍率: <b>{last_vol_x:.2f}x</b>
+          </p>
+          <div style="margin:10px 0;text-align:center;">
+            <img src="cid:{cid}" style="max-width:100%;height:auto;border-radius:4px;" />
+          </div>
+          <div style="font-size:12px;color:#374151;">
+            <b>最新ニュース・IR関連（GoogleニュースRSS）</b>
+            <ul style="margin:4px 0 0 18px;padding:0;">{news_html}</ul>
+          </div>
+        </div>
+        """
+        sections_html.append(card_html)
+
+    html_body = f"""
+    <html>
+      <body>
+        <h2 style="font-family:sans-serif;">日次 株価・チャート・ニュースレポート</h2>
+        {"".join(sections_html)}
+      </body>
+    </html>
+    """
+    return html_body, images
+
+
+def send_email(subject: str, html_body: str, images: list[tuple[str, bytes]]) -> None:
+    host = os.environ["SMTP_HOST"]
+    port = int(os.environ.get("SMTP_PORT", "587"))
+    user = os.environ["SMTP_USER"]
+    password = os.environ["SMTP_PASSWORD"]
     to_addr = os.environ["NOTIFY_TO"]
 
-    msg = MIMEText(body, "plain", "utf-8")
+    msg = MIMEMultipart("related")
     msg["Subject"] = subject
-    msg["From"] = formataddr(("Stock Monitor", smtp_user))
+    msg["From"] = user
     msg["To"] = to_addr
 
-    with smtplib.SMTP(smtp_host, smtp_port) as server:
+    alt = MIMEMultipart("alternative")
+    alt.attach(MIMEText("HTMLメールを表示できる環境でご確認ください。", "plain", "utf-8"))
+    alt.attach(MIMEText(html_body, "html", "utf-8"))
+    msg.attach(alt)
+
+    for cid, png_data in images:
+        img = MIMEImage(png_data, _subtype="png")
+        img.add_header("Content-ID", f"<{cid}>")
+        img.add_header("Content-Disposition", "inline", filename=f"{cid}.png")
+        msg.attach(img)
+
+    with smtplib.SMTP(host, port, timeout=30) as server:
         server.starttls()
-        server.login(smtp_user, smtp_password)
+        server.login(user, password)
         server.send_message(msg)
 
 
 def main() -> None:
-    with open("watchlist.json", "r", encoding="utf-8") as f:
-        watchlist = json.load(f)
-
-    sections = [analyze_ticker(item["ticker"], item["name"]) for item in watchlist]
-    body = "\n\n".join(sections)
-    send_email("日次 株価・チャート指標レポート", body)
+    html_body, images = build_report()
+    send_email("日次 株価・チャート・ニュースレポート", html_body, images)
 
 
 if __name__ == "__main__":
