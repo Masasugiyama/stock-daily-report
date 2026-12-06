@@ -25,6 +25,7 @@ REPO_NAME = "stock-daily-report"
 BRANCH = "main"
 CHARTS_DIR = "charts"
 TDNET_BASE_URL = "https://www.release.tdnet.info/inbs"
+LINE_PUSH_URL = "https://api.line.me/v2/bot/message/push"
 
 
 def calc_rsi(series: pd.Series, period: int = 14) -> pd.Series:
@@ -111,7 +112,9 @@ def _fetch_html(url: str, timeout: int = 12) -> str | None:
         return None
 
 
-def fetch_tdnet_disclosures_for_date(yyyymmdd: str, target_codes: set[str], max_pages: int = 5) -> dict[str, list[dict]]:
+def fetch_tdnet_disclosures_for_date(
+    yyyymmdd: str, target_codes: set[str], max_pages: int = 5
+) -> dict[str, list[dict]]:
     """指定日(YYYYMMDD)のTDnet一覧ページを巡回し、対象銘柄コードの適時開示を抽出する。"""
     found: dict[str, list[dict]] = {c: [] for c in target_codes}
     seen_keys: set[tuple[str, str, str]] = set()
@@ -135,7 +138,6 @@ def fetch_tdnet_disclosures_for_date(yyyymmdd: str, target_codes: set[str], max_
             code_txt = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", "", td_list[1])).strip()
             title_txt = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", "", td_list[3])).strip()
 
-            # TDnetのコードは5桁（末尾0が多い）や4桁の場合があるため正規化して照合
             code_digits = re.sub(r"[^A-Za-z0-9]", "", code_txt)
             matched_code = None
             for c in target_codes:
@@ -268,7 +270,8 @@ def format_tdnet_html(disclosures: list[dict]) -> str:
     )
 
 
-def build_report() -> str:
+def build_report() -> tuple[str, str]:
+    """(html_body, line_summary_text) を返す。"""
     os.makedirs(CHARTS_DIR, exist_ok=True)
 
     with open("watchlist.json", "r", encoding="utf-8") as f:
@@ -278,6 +281,7 @@ def build_report() -> str:
     tdnet_map = fetch_all_tdnet_disclosures(codes)
 
     sections_html = []
+    line_blocks = ["📊 日次 株価・適時開示サマリー"]
 
     for item in watchlist:
         ticker = item["ticker"]
@@ -290,6 +294,7 @@ def build_report() -> str:
 
         if df.empty or len(df) < 30:
             sections_html.append(f"<p><b>{name} ({ticker})</b>: データ取得に失敗しました。</p>")
+            line_blocks.append(f"\n■ {name} ({code}): データ取得失敗")
             continue
 
         close = df["Close"].dropna()
@@ -333,7 +338,8 @@ def build_report() -> str:
             f"https://raw.githubusercontent.com/{REPO_OWNER}/{REPO_NAME}/{BRANCH}/{CHARTS_DIR}/{filename}"
         )
 
-        tdnet_html = format_tdnet_html(tdnet_map.get(code, []))
+        disclosures = tdnet_map.get(code, [])
+        tdnet_html = format_tdnet_html(disclosures)
 
         news_items = fetch_news(name, code, limit=3)
         news_html = (
@@ -372,6 +378,18 @@ def build_report() -> str:
         """
         sections_html.append(card_html)
 
+        block_lines = [
+            f"\n■ {name} ({code}) [{sig_label}]",
+            f"終値 {last_close:,.2f} ({day_pct:+.2f}%) / 1週 {w1_pct} / 1月 {m1_pct}",
+            f"RSI {last_rsi:.1f} / 乖離 {last_div25:+.2f}% / 出来高 {last_vol_x:.2f}x",
+        ]
+        if disclosures:
+            for d in disclosures[:2]:
+                block_lines.append(f"・適時開示 [{d['date']} {d['time']}]: {d['title']}")
+        else:
+            block_lines.append("・適時開示: なし")
+        line_blocks.append("\n".join(block_lines))
+
     html_body = f"""<!DOCTYPE html>
 <html>
   <body style="margin:0;padding:12px;background:#ffffff;color:#111827;">
@@ -380,7 +398,13 @@ def build_report() -> str:
   </body>
 </html>
 """
-    return html_body
+
+    line_text = "\n".join(line_blocks).strip()
+    # LINEの1メッセージ上限（5000文字）に収める安全カット
+    if len(line_text) > 4800:
+        line_text = line_text[:4780] + "\n…（詳細はメールをご確認ください）"
+
+    return html_body, line_text
 
 
 def send_email(subject: str, html_body: str) -> None:
@@ -404,9 +428,41 @@ def send_email(subject: str, html_body: str) -> None:
         server.send_message(msg)
 
 
+def send_line(text: str) -> None:
+    token = os.environ.get("LINE_CHANNEL_ACCESS_TOKEN", "").strip()
+    user_id = os.environ.get("LINE_USER_ID", "").strip()
+    if not token or not user_id:
+        print("[LINE] LINE_CHANNEL_ACCESS_TOKEN または LINE_USER_ID が未設定のためスキップします。")
+        return
+
+    payload = json.dumps(
+        {
+            "to": user_id,
+            "messages": [{"type": "text", "text": text}],
+        }
+    ).encode("utf-8")
+
+    req = urllib.request.Request(
+        LINE_PUSH_URL,
+        data=payload,
+        method="POST",
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {token}",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            print(f"[LINE] 送信完了 (status={resp.status})")
+    except Exception as e:
+        # LINE送信で失敗してもメール送信やジョブ全体は止めない
+        print(f"[LINE] 送信エラー（スキップ）: {e}")
+
+
 def main() -> None:
-    html_body = build_report()
+    html_body, line_text = build_report()
     send_email("日次 株価・チャート・適時開示・ニュースレポート", html_body)
+    send_line(line_text)
 
 
 if __name__ == "__main__":
