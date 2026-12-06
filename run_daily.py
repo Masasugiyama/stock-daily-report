@@ -16,6 +16,7 @@ import matplotlib
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+from matplotlib.patches import Rectangle
 import numpy as np
 import pandas as pd
 import yfinance as yf
@@ -216,26 +217,85 @@ def safe_filename(ticker: str) -> str:
 
 
 def make_chart_png(ticker: str, name: str, df: pd.DataFrame) -> bytes:
-    sub = df.tail(60).copy()
+    sub = df.tail(60).copy().dropna(subset=["Open", "High", "Low", "Close"])
+    x = np.arange(len(sub))
+
     fig, (ax1, ax2) = plt.subplots(
         2, 1, figsize=(7.2, 4.4), sharex=True, gridspec_kw={"height_ratios": [3, 1]}
     )
     plt.rcParams["font.sans-serif"] = "DejaVu Sans"
 
-    ax1.plot(sub.index, sub["Close"], label="Close", linewidth=1.8, color="#111827")
-    ax1.plot(sub.index, sub["MA25"], label="MA25", linewidth=1.2, linestyle="--", color="#2563eb")
-    ax1.plot(sub.index, sub["MA75"], label="MA75", linewidth=1.2, linestyle=":", color="#d97706")
-    ax1.set_title(f"{name} ({ticker}) - 60D Trend & RSI", fontsize=10)
-    ax1.legend(loc="upper left", fontsize=8)
+    # ローソク足描画（陽線：赤 / 陰線：青）
+    body_width = 0.58
+    for idx, (_, row) in enumerate(sub.iterrows()):
+        o = float(row["Open"])
+        h = float(row["High"])
+        l = float(row["Low"])
+        c = float(row["Close"])
+
+        is_up = c >= o
+        color = "#dc2626" if is_up else "#2563eb"
+
+        # ヒゲ（高値〜安値）
+        ax1.vlines(idx, l, h, color=color, linewidth=1.0, zorder=2)
+
+        # 実体（始値〜終値）
+        body_bottom = min(o, c)
+        body_height = abs(c - o)
+        if body_height == 0:
+            # 始値＝終値の十字線は横棒で描画
+            ax1.hlines(
+                c,
+                idx - body_width / 2,
+                idx + body_width / 2,
+                color=color,
+                linewidth=1.4,
+                zorder=3,
+            )
+        else:
+            rect = Rectangle(
+                (idx - body_width / 2, body_bottom),
+                body_width,
+                body_height,
+                facecolor=color if is_up else color,
+                edgecolor=color,
+                linewidth=0.8,
+                alpha=0.9,
+                zorder=3,
+            )
+            ax1.add_patch(rect)
+
+    # 移動平均線（MA25 / MA75）
+    ax1.plot(x, sub["MA25"].to_numpy(), label="MA25", linewidth=1.2, linestyle="--", color="#0ea5e9", zorder=4)
+    ax1.plot(x, sub["MA75"].to_numpy(), label="MA75", linewidth=1.2, linestyle=":", color="#d97706", zorder=4)
+
+    # 凡例用にダミー線を追加
+    ax1.plot([], [], color="#dc2626", linewidth=4, label="Bull (Close>=Open)")
+    ax1.plot([], [], color="#2563eb", linewidth=4, label="Bear (Close<Open)")
+
+    ax1.set_title(f"{name} ({ticker}) - 60D Candlestick & RSI", fontsize=10)
+    ax1.legend(loc="upper left", fontsize=7.5, ncol=2)
     ax1.grid(True, alpha=0.3)
 
-    ax2.plot(sub.index, sub["RSI"], label="RSI(14)", linewidth=1.3, color="#7c3aed")
+    # 下段：RSI(14)
+    ax2.plot(x, sub["RSI"].to_numpy(), label="RSI(14)", linewidth=1.3, color="#7c3aed")
     ax2.axhline(70, color="#dc2626", linestyle="--", linewidth=0.8, alpha=0.7)
     ax2.axhline(30, color="#059669", linestyle="--", linewidth=0.8, alpha=0.7)
     ax2.set_ylim(0, 100)
     ax2.grid(True, alpha=0.3)
 
-    fig.autofmt_xdate()
+    # X軸の日付目盛り（約10営業日ごと）
+    tick_step = max(1, len(sub) // 6)
+    tick_positions = list(range(0, len(sub), tick_step))
+    if (len(sub) - 1) not in tick_positions:
+        tick_positions.append(len(sub) - 1)
+
+    date_labels = [
+        pd.Timestamp(sub.index[pos]).strftime("%m/%d") for pos in tick_positions
+    ]
+    ax2.set_xticks(tick_positions)
+    ax2.set_xticklabels(date_labels, rotation=25, ha="right", fontsize=8)
+
     plt.tight_layout()
 
     buf = io.BytesIO()
