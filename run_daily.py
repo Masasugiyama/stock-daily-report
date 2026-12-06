@@ -24,7 +24,7 @@ REPO_OWNER = "Masasugiyama"
 REPO_NAME = "stock-daily-report"
 BRANCH = "main"
 CHARTS_DIR = "charts"
-MARGIN_HISTORY_FILE = "margin_history.json"
+TDNET_BASE_URL = "https://www.release.tdnet.info/inbs"
 
 
 def calc_rsi(series: pd.Series, period: int = 14) -> pd.Series:
@@ -37,36 +37,23 @@ def calc_rsi(series: pd.Series, period: int = 14) -> pd.Series:
     return 100 - (100 / (1 + rs))
 
 
-def arrow(diff: float | None, threshold: float = 0.01) -> str:
-    if diff is None or pd.isna(diff):
+def arrow(diff: float) -> str:
+    if pd.isna(diff):
         return "→"
-    if diff > threshold:
+    if diff > 0.05:
         return "↗"
-    if diff < -threshold:
+    if diff < -0.05:
         return "↘"
     return "→"
 
 
-def judge_signal(
-    close: float,
-    ma25: float,
-    ma75: float,
-    rsi: float,
-    margin_ratio: float | None = None,
-    margin_diff_prev: float | None = None,
-) -> tuple[str, str]:
+def judge_signal(close: float, ma25: float, ma75: float, rsi: float) -> tuple[str, str]:
     div25 = ((close - ma25) / ma25) * 100 if pd.notna(ma25) and ma25 else 0.0
     uptrend = pd.notna(ma25) and pd.notna(ma75) and (ma25 >= ma75)
 
     if (pd.notna(rsi) and rsi >= 70) or div25 >= 10.0:
         return "利確・警戒", "#c62828"
-
-    # 信用倍率が極端に高い（例: 20倍超）または前回比で大きく悪化している場合は慎重判定
-    heavy_margin = (margin_ratio is not None and margin_ratio >= 20.0) or (
-        margin_diff_prev is not None and margin_diff_prev >= 5.0
-    )
-
-    if uptrend and pd.notna(rsi) and rsi <= 45 and -3.0 <= div25 <= 1.5 and not heavy_margin:
+    if uptrend and pd.notna(rsi) and rsi <= 45 and -3.0 <= div25 <= 1.5:
         return "押し目買い検討", "#1565c0"
     if uptrend:
         return "ホールド（上昇基調）", "#2e7d32"
@@ -84,36 +71,24 @@ def pct_change_lookback(close_series: pd.Series, days: int) -> str:
     return f"{pct:+.2f}%"
 
 
-def _parse_float(text: str) -> float | None:
-    cleaned = text.replace(",", "").replace("倍", "").replace("千株", "").strip()
-    try:
-        val = float(cleaned)
-        return val if np.isfinite(val) else None
-    except ValueError:
-        return None
+def _target_tdnet_dates() -> list[str]:
+    """JST基準でチェック対象日（前営業日・当日）の YYYYMMDD リストを返す。"""
+    jst = datetime.timezone(datetime.timedelta(hours=9))
+    today = datetime.datetime.now(jst).date()
+
+    # 月曜(0)なら3日前の金曜、それ以外は1日前
+    prev_delta = 3 if today.weekday() == 0 else 1
+    prev_day = today - datetime.timedelta(days=prev_delta)
+
+    dates = []
+    for d in (prev_day, today):
+        s = d.strftime("%Y%m%d")
+        if s not in dates:
+            dates.append(s)
+    return dates
 
 
-def _resolve_ref_date(mm_dd: str, ref_year: int | None = None) -> str:
-    """MM/DD 文字列から YYYY-MM-DD を推定する（未来日になりすぎる場合は前年扱い）。"""
-    today = datetime.date.today()
-    year = ref_year or today.year
-    try:
-        month, day = map(int, mm_dd.split("/"))
-        candidate = datetime.date(year, month, day)
-        if ref_year is None and (candidate - today).days > 30:
-            candidate = datetime.date(year - 1, month, day)
-        return candidate.isoformat()
-    except Exception:
-        return today.isoformat()
-
-
-def fetch_margin_table_kabutan(code: str) -> list[dict]:
-    """
-    株探の銘柄ページから週次信用残テーブル（日付・売り残・買い残・倍率）を抽出し、
-    基準日昇順のリストで返す。
-    各要素: {"ref_date": "2026-11-27", "label": "11/27", "sell": 3566.2, "buy": 49008.9, "ratio": 13.74}
-    """
-    url = f"https://kabutan.jp/stock/?code={urllib.parse.quote(code)}"
+def _fetch_html(url: str, timeout: int = 12) -> str | None:
     req = urllib.request.Request(
         url,
         headers={
@@ -124,182 +99,98 @@ def fetch_margin_table_kabutan(code: str) -> list[dict]:
         },
     )
     try:
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            html = resp.read().decode("utf-8", errors="ignore")
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read()
+        for enc in ("utf-8", "cp932", "euc_jp"):
+            try:
+                return raw.decode(enc)
+            except UnicodeDecodeError:
+                continue
+        return raw.decode("utf-8", errors="ignore")
     except Exception:
-        return []
+        return None
 
-    # テーブル行単位で MM/DD と3つの数値（売り残・買い残・倍率）を抽出
-    rows: list[dict] = []
-    tr_matches = re.findall(r"<tr[^>]*>(.*?)</tr>", html, flags=re.S | re.I)
 
-    for tr in tr_matches:
-        cells = re.findall(r"<t[hd][^>]*>(.*?)</t[hd]>", tr, flags=re.S | re.I)
-        cleaned_cells = [re.sub(r"<[^>]+>", "", c).strip() for c in cells]
-        cleaned_cells = [re.sub(r"\s+", " ", c) for c in cleaned_cells if c != ""]
+def fetch_tdnet_disclosures_for_date(yyyymmdd: str, target_codes: set[str], max_pages: int = 5) -> dict[str, list[dict]]:
+    """指定日(YYYYMMDD)のTDnet一覧ページを巡回し、対象銘柄コードの適時開示を抽出する。"""
+    found: dict[str, list[dict]] = {c: [] for c in target_codes}
+    seen_keys: set[tuple[str, str, str]] = set()
 
-        if len(cleaned_cells) < 4:
-            continue
+    for page_idx in range(1, max_pages + 1):
+        url = f"{TDNET_BASE_URL}/I_list_{page_idx:03d}_{yyyymmdd}.html"
+        html = _fetch_html(url)
+        if not html:
+            break
 
-        date_match = re.fullmatch(r"(\d{1,2}/\d{1,2})", cleaned_cells[0])
-        if not date_match:
-            continue
+        tr_list = re.findall(r"<tr[^>]*>(.*?)</tr>", html, flags=re.S | re.I)
+        if not tr_list:
+            break
 
-        mm_dd = date_match.group(1)
-        sell_val = _parse_float(cleaned_cells[1])
-        buy_val = _parse_float(cleaned_cells[2])
-        ratio_val = _parse_float(cleaned_cells[3])
+        for tr in tr_list:
+            td_list = re.findall(r"<td[^>]*>(.*?)</td>", tr, flags=re.S | re.I)
+            if len(td_list) < 4:
+                continue
 
-        if ratio_val is not None and ratio_val > 0:
-            ref_date = _resolve_ref_date(mm_dd)
-            rows.append(
+            time_txt = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", "", td_list[0])).strip()
+            code_txt = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", "", td_list[1])).strip()
+            title_txt = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", "", td_list[3])).strip()
+
+            # TDnetのコードは5桁（末尾0が多い）や4桁の場合があるため正規化して照合
+            code_digits = re.sub(r"[^A-Za-z0-9]", "", code_txt)
+            matched_code = None
+            for c in target_codes:
+                if code_digits == c or code_digits == f"{c}0" or code_txt.startswith(c):
+                    matched_code = c
+                    break
+
+            if not matched_code:
+                continue
+
+            href_match = re.search(r'href=["\']([^"\']+\.pdf)["\']', tr, flags=re.I)
+            pdf_url = ""
+            if href_match:
+                href = href_match.group(1)
+                if href.startswith("http"):
+                    pdf_url = href
+                elif href.startswith("/"):
+                    pdf_url = f"https://www.release.tdnet.info{href}"
+                else:
+                    pdf_url = f"{TDNET_BASE_URL}/{href}"
+
+            dedup_key = (matched_code, yyyymmdd, title_txt)
+            if dedup_key in seen_keys:
+                continue
+            seen_keys.add(dedup_key)
+
+            date_label = f"{yyyymmdd[4:6]}/{yyyymmdd[6:8]}"
+            found[matched_code].append(
                 {
-                    "ref_date": ref_date,
-                    "label": mm_dd,
-                    "sell": sell_val,
-                    "buy": buy_val,
-                    "ratio": ratio_val,
+                    "date": date_label,
+                    "time": time_txt,
+                    "title": title_txt or "適時開示あり",
+                    "url": pdf_url,
                 }
             )
 
-    # 重複基準日を除去して日付昇順に整列
-    dedup: dict[str, dict] = {}
-    for r in rows:
-        dedup[r["ref_date"]] = r
-
-    sorted_rows = [dedup[k] for k in sorted(dedup.keys())]
-    return sorted_rows
+    return found
 
 
-def load_margin_history() -> dict[str, dict]:
-    """
-    margin_history.json の構造:
-    {
-      "4519.T": {
-        "weekly": [{"ref_date": "...", "label": "11/27", "sell": ..., "buy": ..., "ratio": ...}],
-        "daily_checks": [{"checked_date": "2026-12-06", "ref_date": "2026-11-27", "ratio": 13.74}]
-      }
-    }
-    """
-    if not os.path.exists(MARGIN_HISTORY_FILE):
-        return {}
+def fetch_all_tdnet_disclosures(codes: list[str]) -> dict[str, list[dict]]:
+    """前営業日・当日のTDnet適時開示を銘柄コードごとにまとめて返す。"""
+    target_codes = {c.strip() for c in codes if c.strip()}
+    combined: dict[str, list[dict]] = {c: [] for c in target_codes}
+    if not target_codes:
+        return combined
+
     try:
-        with open(MARGIN_HISTORY_FILE, "r", encoding="utf-8") as f:
-            data = json.load(f)
-            return data if isinstance(data, dict) else {}
+        for yyyymmdd in _target_tdnet_dates():
+            day_map = fetch_tdnet_disclosures_for_date(yyyymmdd, target_codes)
+            for c, items in day_map.items():
+                combined[c].extend(items)
     except Exception:
-        return {}
+        pass
 
-
-def save_margin_history(history: dict[str, dict]) -> None:
-    with open(MARGIN_HISTORY_FILE, "w", encoding="utf-8") as f:
-        json.dump(history, f, ensure_ascii=False, indent=2)
-
-
-def _format_diff(curr: float | None, prev: float | None, prefix: str) -> tuple[str, float | None]:
-    if curr is None or prev is None:
-        return f"{prefix} —", None
-    diff = curr - prev
-    return f"{prefix} {diff:+.2f} {arrow(diff)}", diff
-
-
-def update_and_format_margin(
-    history: dict[str, dict], ticker: str, code: str, run_date: str
-) -> tuple[str, float | None, float | None]:
-    record = history.get(ticker)
-    if not isinstance(record, dict):
-        record = {"weekly": [], "daily_checks": []}
-
-    weekly_map: dict[str, dict] = {
-        item["ref_date"]: item for item in record.get("weekly", []) if isinstance(item, dict) and "ref_date" in item
-    }
-
-    fetched_rows = fetch_margin_table_kabutan(code)
-    for row in fetched_rows:
-        weekly_map[row["ref_date"]] = row
-
-    weekly_list = [weekly_map[k] for k in sorted(weekly_map.keys())][-24:]
-
-    daily_checks: list[dict] = [
-        item for item in record.get("daily_checks", []) if isinstance(item, dict) and "checked_date" in item
-    ]
-
-    if weekly_list:
-        latest_week = weekly_list[-1]
-        latest_ratio = float(latest_week["ratio"])
-        ref_date_str = latest_week.get("label") or latest_week["ref_date"][5:].replace("-", "/")
-
-        if daily_checks and daily_checks[-1]["checked_date"] == run_date:
-            daily_checks[-1] = {
-                "checked_date": run_date,
-                "ref_date": latest_week["ref_date"],
-                "ratio": latest_ratio,
-            }
-        else:
-            daily_checks.append(
-                {
-                    "checked_date": run_date,
-                    "ref_date": latest_week["ref_date"],
-                    "ratio": latest_ratio,
-                }
-            )
-        daily_checks = daily_checks[-30:]
-
-        record["weekly"] = weekly_list
-        record["daily_checks"] = daily_checks
-        history[ticker] = record
-
-        # 1. 前日比（直近の日次チェック履歴と比較）
-        if len(daily_checks) >= 2:
-            prev_1d_ratio = float(daily_checks[-2]["ratio"])
-            d1_str, _ = _format_diff(latest_ratio, prev_1d_ratio, "前日比")
-        else:
-            d1_str, _ = "前日比 —", None
-
-        # 2. 前回比（週次データの1つ前と比較）
-        if len(weekly_list) >= 2:
-            prev_week_ratio = float(weekly_list[-2]["ratio"])
-            prev_str, diff_prev = _format_diff(latest_ratio, prev_week_ratio, "前回比")
-        else:
-            prev_str, diff_prev = "前回比 —", None
-
-        # 3. 1か月前比（基準日が約25〜35日前、または4〜5週前の週次データと比較）
-        latest_dt = datetime.date.fromisoformat(latest_week["ref_date"])
-        month_candidate = None
-        for item in reversed(weekly_list[:-1]):
-            item_dt = datetime.date.fromisoformat(item["ref_date"])
-            if (latest_dt - item_dt).days >= 25:
-                month_candidate = item
-                break
-        if month_candidate is None and len(weekly_list) >= 5:
-            month_candidate = weekly_list[-5]
-
-        if month_candidate is not None:
-            m1_str, _ = _format_diff(latest_ratio, float(month_candidate["ratio"]), "1か月前比")
-        else:
-            m1_str = "1か月前比 —"
-
-        sell_val = latest_week.get("sell")
-        buy_val = latest_week.get("buy")
-        残高_parts = []
-        if sell_val is not None:
-            残高_parts.append(f"売り残 {sell_val:,.1f}千株")
-        if buy_val is not None:
-            残高_parts.append(f"買い残 {buy_val:,.1f}千株")
-        残高_text = f"（{' / '.join(残高_parts)}）" if 残高_parts else ""
-
-        html_text = (
-            f"信用倍率: <b>{latest_ratio:.2f}倍</b> "
-            f"<small>[基準日: {ref_date_str}]</small>{残高_text} ｜ "
-            f"{d1_str} / {prev_str} / {m1_str}"
-        )
-        return html_text, latest_ratio, diff_prev
-
-    # まだデータが取得できていない場合も N/A ではなく準備中表記にする
-    record["weekly"] = weekly_list
-    record["daily_checks"] = daily_checks
-    history[ticker] = record
-    return "信用倍率: 集計中（前日比 — / 前回比 — / 1か月前比 —）", None, None
+    return combined
 
 
 def fetch_news(name: str, code: str, limit: int = 3) -> list[dict]:
@@ -352,13 +243,39 @@ def make_chart_png(ticker: str, name: str, df: pd.DataFrame) -> bytes:
     return buf.read()
 
 
+def format_tdnet_html(disclosures: list[dict]) -> str:
+    if not disclosures:
+        return (
+            "<div style='margin:8px 0;padding:8px 10px;background:#f9fafb;border-left:3px solid #9ca3af;font-size:12px;color:#4b5563;'>"
+            "<b>TDnet 適時開示（前営業日〜当日）</b>：該当なし"
+            "</div>"
+        )
+
+    lis = []
+    for d in disclosures:
+        meta = f"[{d['date']} {d['time']}]".strip()
+        if d.get("url"):
+            title_part = f"<a href='{d['url']}' style='color:#1d4ed8;font-weight:bold;'>{d['title']}</a>"
+        else:
+            title_part = f"<b>{d['title']}</b>"
+        lis.append(f"<li><small>{meta}</small> {title_part}</li>")
+
+    return (
+        "<div style='margin:8px 0;padding:8px 10px;background:#eff6ff;border-left:3px solid #2563eb;font-size:12px;color:#1e3a8a;'>"
+        "<b>TDnet 適時開示（前営業日〜当日）</b>"
+        f"<ul style='margin:4px 0 0 18px;padding:0;'>{''.join(lis)}</ul>"
+        "</div>"
+    )
+
+
 def build_report() -> str:
     os.makedirs(CHARTS_DIR, exist_ok=True)
-    margin_history = load_margin_history()
-    run_date = datetime.date.today().isoformat()
 
     with open("watchlist.json", "r", encoding="utf-8") as f:
         watchlist = json.load(f)
+
+    codes = [item.get("code", item["ticker"].replace(".T", "")) for item in watchlist]
+    tdnet_map = fetch_all_tdnet_disclosures(codes)
 
     sections_html = []
 
@@ -404,12 +321,7 @@ def build_report() -> str:
         last_ma75 = float(ma75.iloc[-1])
         last_vol_x = float(vol_ratio.iloc[-1]) if pd.notna(vol_ratio.iloc[-1]) else 0.0
 
-        margin_html, margin_val, margin_diff_prev = update_and_format_margin(
-            margin_history, ticker, code, run_date
-        )
-        sig_label, sig_color = judge_signal(
-            last_close, last_ma25, last_ma75, last_rsi, margin_val, margin_diff_prev
-        )
+        sig_label, sig_color = judge_signal(last_close, last_ma25, last_ma75, last_rsi)
 
         filename = safe_filename(ticker)
         filepath = os.path.join(CHARTS_DIR, filename)
@@ -420,6 +332,8 @@ def build_report() -> str:
         chart_url = (
             f"https://raw.githubusercontent.com/{REPO_OWNER}/{REPO_NAME}/{BRANCH}/{CHARTS_DIR}/{filename}"
         )
+
+        tdnet_html = format_tdnet_html(tdnet_map.get(code, []))
 
         news_items = fetch_news(name, code, limit=3)
         news_html = (
@@ -446,9 +360,7 @@ def build_report() -> str:
             25日線乖離: <b>{last_div25:+.2f}%</b> {arrow(div_diff)}（25日線 {last_ma25:,.1f} / 75日線 {last_ma75:,.1f}）｜
             出来高倍率: <b>{last_vol_x:.2f}x</b>
           </p>
-          <p style="margin:4px 0;font-size:13px;color:#1f2937;background:#f3f4f6;padding:6px 10px;border-radius:6px;">
-            {margin_html}
-          </p>
+          {tdnet_html}
           <div style="margin:12px 0;">
             <img src="{chart_url}" alt="{name} chart" width="640" style="display:block;max-width:100%;height:auto;border-radius:4px;" />
           </div>
@@ -460,12 +372,10 @@ def build_report() -> str:
         """
         sections_html.append(card_html)
 
-    save_margin_history(margin_history)
-
     html_body = f"""<!DOCTYPE html>
 <html>
   <body style="margin:0;padding:12px;background:#ffffff;color:#111827;">
-    <h2 style="font-family:sans-serif;margin-top:0;">日次 株価・チャート・ニュースレポート</h2>
+    <h2 style="font-family:sans-serif;margin-top:0;">日次 株価・チャート・適時開示・ニュースレポート</h2>
     {"".join(sections_html)}
   </body>
 </html>
@@ -496,7 +406,7 @@ def send_email(subject: str, html_body: str) -> None:
 
 def main() -> None:
     html_body = build_report()
-    send_email("日次 株価・チャート・ニュースレポート", html_body)
+    send_email("日次 株価・チャート・適時開示・ニュースレポート", html_body)
 
 
 if __name__ == "__main__":
