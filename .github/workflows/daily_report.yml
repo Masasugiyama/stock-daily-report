@@ -2,9 +2,12 @@ name: Daily Stock Report
 
 on:
   schedule:
-    # UTC 22:00 = JST 翌朝 07:00（必要に応じて時間を調整してください）
+    # UTC 22:00 = JST 翌朝 07:00
     - cron: "0 22 * * *"
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   run-report:
@@ -32,3 +35,14 @@ jobs:
           SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
           NOTIFY_TO: ${{ secrets.NOTIFY_TO }}
         run: python run_daily.py
+
+      - name: Commit updated charts
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add charts/
+          if ! git diff --staged --quiet; then
+            git commit -m "Update daily charts"
+            git pull --rebase origin main
+            git push
+          fi
