@@ -1,4 +1,5 @@
 import datetime
+import email.utils
 import io
 import json
 import os
@@ -212,6 +213,95 @@ def fetch_news(name: str, code: str, limit: int = 3) -> list[dict]:
     return items
 
 
+def _normalize_text(s: str) -> str:
+    """全角英数字を半角に揃えて比較しやすくする。"""
+    return s.translate(
+        str.maketrans(
+            "０１２３４５６７８９ＡＢＣＤＥＦＧＨＩＪＫＬＭＮＯＰＱＲＳＴＵＶＷＸＹＺａｂｃｄｅｆｇｈｉｊｋｌｍｎｏｐｑｒｓｔｕｖｗｘｙｚ",
+            "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz",
+        )
+    ).lower()
+
+
+def fetch_ratings(name: str, code: str, max_age_days: int = 3, limit: int = 3) -> list[dict]:
+    """直近の証券会社レーティング・目標株価ニュースを取得する（なければ空リスト）。"""
+    kw = "レーティング OR レイティング OR 目標株価 OR 格上げ OR 格下げ OR 新規カバレッジ"
+    query = urllib.parse.quote(f'("{name}" OR {code}) ({kw})')
+    url = f"https://news.google.com/rss/search?q={query}&hl=ja&gl=JP&ceid=JP:ja"
+
+    try:
+        feed = feedparser.parse(url)
+    except Exception:
+        return []
+
+    now_utc = datetime.datetime.now(datetime.timezone.utc)
+    norm_name = _normalize_text(name).replace(" ", "")
+    norm_code = _normalize_text(code)
+    rating_words = ("レーティング", "レイティング", "目標株価", "格上げ", "格下げ", "カバレッジ", "投資判断")
+
+    items = []
+    seen_titles: set[str] = set()
+
+    for entry in feed.entries[:10]:
+        title = entry.get("title", "").strip()
+        if not title or title in seen_titles:
+            continue
+
+        # 公開日時が取得できる場合は直近 max_age_days 日以内に絞る
+        pub_raw = entry.get("published", "")
+        if pub_raw:
+            try:
+                pub_dt = email.utils.parsedate_to_datetime(pub_raw)
+                if pub_dt.tzinfo is None:
+                    pub_dt = pub_dt.replace(tzinfo=datetime.timezone.utc)
+                if (now_utc - pub_dt).total_seconds() > max_age_days * 86400:
+                    continue
+            except Exception:
+                pass
+
+        norm_title = _normalize_text(title).replace(" ", "")
+        has_stock = (norm_name and norm_name in norm_title) or (norm_code and norm_code in norm_title)
+        has_rating_kw = any(w in title for w in rating_words)
+
+        if not (has_stock and has_rating_kw):
+            continue
+
+        seen_titles.add(title)
+        items.append(
+            {
+                "title": title,
+                "link": entry.get("link", ""),
+                "published": pub_raw[:16],
+            }
+        )
+        if len(items) >= limit:
+            break
+
+    return items
+
+
+def format_ratings_html(ratings: list[dict]) -> str:
+    """レーティング発表があるときだけHTMLブロックを返し、ないときは空文字を返す。"""
+    if not ratings:
+        return ""
+
+    lis = []
+    for r in ratings:
+        pub = f"<small>({r['published']})</small>" if r.get("published") else ""
+        if r.get("link"):
+            title_part = f"<a href='{r['link']}' style='color:#6b21a8;font-weight:bold;'>{r['title']}</a>"
+        else:
+            title_part = f"<b>{r['title']}</b>"
+        lis.append(f"<li>{title_part} {pub}</li>")
+
+    return (
+        "<div style='margin:8px 0;padding:8px 10px;background:#faf5ff;border-left:3px solid #7e22ce;font-size:12px;color:#581c87;'>"
+        "<b>証券会社レーティング・目標株価</b>"
+        f"<ul style='margin:4px 0 0 18px;padding:0;'>{''.join(lis)}</ul>"
+        "</div>"
+    )
+
+
 def safe_filename(ticker: str) -> str:
     return re.sub(r"[^A-Za-z0-9._-]", "_", ticker) + ".png"
 
@@ -243,7 +333,6 @@ def make_chart_png(ticker: str, name: str, df: pd.DataFrame) -> bytes:
         body_bottom = min(o, c)
         body_height = abs(c - o)
         if body_height == 0:
-            # 始値＝終値の十字線は横棒で描画
             ax1.hlines(
                 c,
                 idx - body_width / 2,
@@ -257,7 +346,7 @@ def make_chart_png(ticker: str, name: str, df: pd.DataFrame) -> bytes:
                 (idx - body_width / 2, body_bottom),
                 body_width,
                 body_height,
-                facecolor=color if is_up else color,
+                facecolor=color,
                 edgecolor=color,
                 linewidth=0.8,
                 alpha=0.9,
@@ -269,7 +358,7 @@ def make_chart_png(ticker: str, name: str, df: pd.DataFrame) -> bytes:
     ax1.plot(x, sub["MA25"].to_numpy(), label="MA25", linewidth=1.2, linestyle="--", color="#0ea5e9", zorder=4)
     ax1.plot(x, sub["MA75"].to_numpy(), label="MA75", linewidth=1.2, linestyle=":", color="#d97706", zorder=4)
 
-    # 凡例用にダミー線を追加
+    # 凡例用ダミー
     ax1.plot([], [], color="#dc2626", linewidth=4, label="Bull (Close>=Open)")
     ax1.plot([], [], color="#2563eb", linewidth=4, label="Bear (Close<Open)")
 
@@ -284,7 +373,7 @@ def make_chart_png(ticker: str, name: str, df: pd.DataFrame) -> bytes:
     ax2.set_ylim(0, 100)
     ax2.grid(True, alpha=0.3)
 
-    # X軸の日付目盛り（約10営業日ごと）
+    # X軸の日付目盛り
     tick_step = max(1, len(sub) // 6)
     tick_positions = list(range(0, len(sub), tick_step))
     if (len(sub) - 1) not in tick_positions:
@@ -401,6 +490,9 @@ def build_report() -> tuple[str, str]:
         disclosures = tdnet_map.get(code, [])
         tdnet_html = format_tdnet_html(disclosures)
 
+        ratings = fetch_ratings(name, code, max_age_days=3, limit=3)
+        ratings_html = format_ratings_html(ratings)
+
         news_items = fetch_news(name, code, limit=3)
         news_html = (
             "".join(
@@ -427,6 +519,7 @@ def build_report() -> tuple[str, str]:
             出来高倍率: <b>{last_vol_x:.2f}x</b>
           </p>
           {tdnet_html}
+          {ratings_html}
           <div style="margin:12px 0;">
             <img src="{chart_url}" alt="{name} chart" width="640" style="display:block;max-width:100%;height:auto;border-radius:4px;" />
           </div>
@@ -448,6 +541,12 @@ def build_report() -> tuple[str, str]:
                 block_lines.append(f"・適時開示 [{d['date']} {d['time']}]: {d['title']}")
         else:
             block_lines.append("・適時開示: なし")
+
+        # レーティングは発表があるときだけLINEにも追加（なければ空欄＝行なし）
+        if ratings:
+            for r in ratings[:2]:
+                block_lines.append(f"・レーティング: {r['title']}")
+
         line_blocks.append("\n".join(block_lines))
 
     html_body = f"""<!DOCTYPE html>
@@ -460,7 +559,6 @@ def build_report() -> tuple[str, str]:
 """
 
     line_text = "\n".join(line_blocks).strip()
-    # LINEの1メッセージ上限（5000文字）に収める安全カット
     if len(line_text) > 4800:
         line_text = line_text[:4780] + "\n…（詳細はメールをご確認ください）"
 
@@ -515,7 +613,6 @@ def send_line(text: str) -> None:
         with urllib.request.urlopen(req, timeout=15) as resp:
             print(f"[LINE] 送信完了 (status={resp.status})")
     except Exception as e:
-        # LINE送信で失敗してもメール送信やジョブ全体は止めない
         print(f"[LINE] 送信エラー（スキップ）: {e}")
 
 
