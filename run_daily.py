@@ -3,9 +3,11 @@ import json
 import os
 import smtplib
 import urllib.parse
+from email.header import Header
 from email.mime.image import MIMEImage
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
+from email.utils import formataddr
 
 import feedparser
 import matplotlib
@@ -40,7 +42,7 @@ def judge_signal(close: float, ma25: float, ma75: float, rsi: float) -> tuple[st
     div25 = ((close - ma25) / ma25) * 100 if pd.notna(ma25) and ma25 else 0.0
     uptrend = pd.notna(ma25) and pd.notna(ma75) and (ma25 >= ma75)
 
-    if pd.notna(rsi) and rsi >= 70 or div25 >= 10.0:
+    if (pd.notna(rsi) and rsi >= 70) or div25 >= 10.0:
         return "利確・警戒", "#c62828"
     if uptrend and pd.notna(rsi) and rsi <= 45 and -3.0 <= div25 <= 1.5:
         return "押し目買い検討", "#1565c0"
@@ -166,9 +168,9 @@ def build_report() -> tuple[str, list[tuple[str, bytes]]]:
 
         card_html = f"""
         <div style="border:1px solid #d1d5db;border-radius:8px;padding:14px;margin-bottom:18px;font-family:sans-serif;">
-          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
-            <h3 style="margin:0;font-size:16px;">■ {name} ({ticker})</h3>
-            <span style="background:{sig_color};color:#fff;padding:3px 10px;border-radius:12px;font-size:12px;font-weight:bold;">
+          <div style="margin-bottom:8px;">
+            <span style="font-size:16px;font-weight:bold;">■ {name} ({ticker})</span>
+            <span style="background:{sig_color};color:#fff;padding:3px 10px;border-radius:12px;font-size:12px;font-weight:bold;margin-left:8px;">
               {sig_label}
             </span>
           </div>
@@ -180,8 +182,8 @@ def build_report() -> tuple[str, list[tuple[str, bytes]]]:
             25日線乖離: <b>{last_div25:+.2f}%</b> {arrow(div_diff)}（25日線 {last_ma25:,.1f} / 75日線 {last_ma75:,.1f}）｜
             出来高倍率: <b>{last_vol_x:.2f}x</b>
           </p>
-          <div style="margin:10px 0;text-align:center;">
-            <img src="cid:{cid}" style="max-width:100%;height:auto;border-radius:4px;" />
+          <div style="margin:12px 0;">
+            <img src="cid:{cid}" alt="{name} chart" width="640" style="display:block;max-width:100%;height:auto;border-radius:4px;" />
           </div>
           <div style="font-size:12px;color:#374151;">
             <b>最新ニュース・IR関連（GoogleニュースRSS）</b>
@@ -191,14 +193,14 @@ def build_report() -> tuple[str, list[tuple[str, bytes]]]:
         """
         sections_html.append(card_html)
 
-    html_body = f"""
-    <html>
-      <body>
-        <h2 style="font-family:sans-serif;">日次 株価・チャート・ニュースレポート</h2>
-        {"".join(sections_html)}
-      </body>
-    </html>
-    """
+    html_body = f"""<!DOCTYPE html>
+<html>
+  <body style="margin:0;padding:12px;background:#ffffff;color:#111827;">
+    <h2 style="font-family:sans-serif;margin-top:0;">日次 株価・チャート・ニュースレポート</h2>
+    {"".join(sections_html)}
+  </body>
+</html>
+"""
     return html_body, images
 
 
@@ -210,18 +212,17 @@ def send_email(subject: str, html_body: str, images: list[tuple[str, bytes]]) ->
     to_addr = os.environ["NOTIFY_TO"]
 
     msg = MIMEMultipart("related")
-    msg["Subject"] = subject
-    msg["From"] = user
+    msg["Subject"] = Header(subject, "utf-8")
+    msg["From"] = formataddr((str(Header("日次株価レポート", "utf-8")), user))
     msg["To"] = to_addr
 
-    alt = MIMEMultipart("alternative")
-    alt.attach(MIMEText("HTMLメールを表示できる環境でご確認ください。", "plain", "utf-8"))
-    alt.attach(MIMEText(html_body, "html", "utf-8"))
-    msg.attach(alt)
+    html_part = MIMEText(html_body, "html", "utf-8")
+    msg.attach(html_part)
 
     for cid, png_data in images:
         img = MIMEImage(png_data, _subtype="png")
         img.add_header("Content-ID", f"<{cid}>")
+        img.add_header("X-Attachment-Id", cid)
         img.add_header("Content-Disposition", "inline", filename=f"{cid}.png")
         msg.attach(img)
 
