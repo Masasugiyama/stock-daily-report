@@ -4,6 +4,7 @@ import os
 import re
 import smtplib
 import urllib.parse
+import urllib.request
 from email.header import Header
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
@@ -21,6 +22,7 @@ REPO_OWNER = "Masasugiyama"
 REPO_NAME = "stock-daily-report"
 BRANCH = "main"
 CHARTS_DIR = "charts"
+MARGIN_HISTORY_FILE = "margin_history.json"
 
 
 def calc_rsi(series: pd.Series, period: int = 14) -> pd.Series:
@@ -43,13 +45,26 @@ def arrow(diff: float) -> str:
     return "→"
 
 
-def judge_signal(close: float, ma25: float, ma75: float, rsi: float) -> tuple[str, str]:
+def judge_signal(
+    close: float,
+    ma25: float,
+    ma75: float,
+    rsi: float,
+    margin_ratio: float | None = None,
+    margin_diff_1d: float | None = None,
+) -> tuple[str, str]:
     div25 = ((close - ma25) / ma25) * 100 if pd.notna(ma25) and ma25 else 0.0
     uptrend = pd.notna(ma25) and pd.notna(ma75) and (ma25 >= ma75)
 
     if (pd.notna(rsi) and rsi >= 70) or div25 >= 10.0:
         return "利確・警戒", "#c62828"
-    if uptrend and pd.notna(rsi) and rsi <= 45 and -3.0 <= div25 <= 1.5:
+
+    # 信用倍率が極端に高い（例: 10倍超）または直近で大きく悪化している場合は慎重判定
+    heavy_margin = (margin_ratio is not None and margin_ratio >= 10.0) or (
+        margin_diff_1d is not None and margin_diff_1d >= 1.5
+    )
+
+    if uptrend and pd.notna(rsi) and rsi <= 45 and -3.0 <= div25 <= 1.5 and not heavy_margin:
         return "押し目買い検討", "#1565c0"
     if uptrend:
         return "ホールド（上昇基調）", "#2e7d32"
@@ -65,6 +80,97 @@ def pct_change_lookback(close_series: pd.Series, days: int) -> str:
         return "N/A"
     pct = ((curr_val - prev_val) / prev_val) * 100
     return f"{pct:+.2f}%"
+
+
+def _parse_num(text: str) -> float | None:
+    cleaned = text.replace(",", "").replace("倍", "").replace("株", "").strip()
+    try:
+        val = float(cleaned)
+        return val if np.isfinite(val) else None
+    except ValueError:
+        return None
+
+
+def fetch_margin_ratio_kabutan(code: str) -> float | None:
+    """株探の銘柄ページから信用倍率を取得する（取得不可時はNone）。"""
+    url = f"https://kabutan.jp/stock/?code={urllib.parse.quote(code)}"
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            html = resp.read().decode("utf-8", errors="ignore")
+    except Exception:
+        return None
+
+    # 「信用倍率」付近の数値パターンを抽出
+    patterns = [
+        r"信用倍率[^0-9\-]*([0-9]+(?:\.[0-9]+)?)\s*倍",
+        r"信用倍率.*?<td[^>]*>\s*([0-9]+(?:\.[0-9]+)?)",
+    ]
+    for pat in patterns:
+        m = re.search(pat, html, flags=re.S)
+        if m:
+            val = _parse_num(m.group(1))
+            if val is not None and 0 < val < 500:
+                return val
+    return None
+
+
+def load_margin_history() -> dict[str, list[dict]]:
+    if not os.path.exists(MARGIN_HISTORY_FILE):
+        return {}
+    try:
+        with open(MARGIN_HISTORY_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_margin_history(history: dict[str, list[dict]]) -> None:
+    with open(MARGIN_HISTORY_FILE, "w", encoding="utf-8") as f:
+        json.dump(history, f, ensure_ascii=False, indent=2)
+
+
+def update_and_format_margin(
+    history: dict[str, list[dict]], ticker: str, code: str, trade_date: str
+) -> tuple[str, float | None, float | None]:
+    """日次の信用倍率履歴を更新し、表示文字列・現在値・前日差を返す。"""
+    entries = history.get(ticker, [])
+    fetched = fetch_margin_ratio_kabutan(code)
+
+    if fetched is not None:
+        if entries and entries[-1].get("date") == trade_date:
+            entries[-1]["ratio"] = fetched
+        else:
+            entries.append({"date": trade_date, "ratio": fetched})
+        # 直近30件まで保持
+        entries = entries[-30:]
+        history[ticker] = entries
+
+    if not entries:
+        return "信用倍率: N/A（取得対象外/取得待ち）", None, None
+
+    latest_val = float(entries[-1]["ratio"])
+    diff_1d_str = "前日比 N/A"
+    diff_1d_num: float | None = None
+    if len(entries) >= 2:
+        prev_1d = float(entries[-2]["ratio"])
+        diff_1d_num = latest_val - prev_1d
+        diff_1d_str = f"前日比 {diff_1d_num:+.2f}倍 {arrow(diff_1d_num)}"
+
+    diff_1w_str = "1週前比 N/A"
+    if len(entries) >= 6:
+        prev_1w = float(entries[-6]["ratio"])
+        diff_1w_num = latest_val - prev_1w
+        diff_1w_str = f"1週前比 {diff_1w_num:+.2f}倍 {arrow(diff_1w_num)}"
+
+    text = f"信用倍率: <b>{latest_val:.2f}倍</b>（{diff_1d_str} / {diff_1w_str}）"
+    return text, latest_val, diff_1d_num
 
 
 def fetch_news(name: str, code: str, limit: int = 3) -> list[dict]:
@@ -117,6 +223,7 @@ def make_chart_png(ticker: str, name: str, df: pd.DataFrame) -> bytes:
 
 def build_report() -> str:
     os.makedirs(CHARTS_DIR, exist_ok=True)
+    margin_history = load_margin_history()
 
     with open("watchlist.json", "r", encoding="utf-8") as f:
         watchlist = json.load(f)
@@ -138,6 +245,7 @@ def build_report() -> str:
 
         close = df["Close"].dropna()
         vol = df["Volume"].dropna()
+        trade_date = str(close.index[-1])[:10]
 
         ma25 = close.rolling(25).mean()
         ma75 = close.rolling(75).mean()
@@ -165,7 +273,12 @@ def build_report() -> str:
         last_ma75 = float(ma75.iloc[-1])
         last_vol_x = float(vol_ratio.iloc[-1]) if pd.notna(vol_ratio.iloc[-1]) else 0.0
 
-        sig_label, sig_color = judge_signal(last_close, last_ma25, last_ma75, last_rsi)
+        margin_html, margin_val, margin_diff_1d = update_and_format_margin(
+            margin_history, ticker, code, trade_date
+        )
+        sig_label, sig_color = judge_signal(
+            last_close, last_ma25, last_ma75, last_rsi, margin_val, margin_diff_1d
+        )
 
         filename = safe_filename(ticker)
         filepath = os.path.join(CHARTS_DIR, filename)
@@ -197,6 +310,9 @@ def build_report() -> str:
             25日線乖離: <b>{last_div25:+.2f}%</b> {arrow(div_diff)}（25日線 {last_ma25:,.1f} / 75日線 {last_ma75:,.1f}）｜
             出来高倍率: <b>{last_vol_x:.2f}x</b>
           </p>
+          <p style="margin:4px 0;font-size:13px;color:#1f2937;background:#f3f4f6;padding:6px 10px;border-radius:6px;">
+            {margin_html}
+          </p>
           <div style="margin:12px 0;">
             <img src="{chart_url}" alt="{name} chart" width="640" style="display:block;max-width:100%;height:auto;border-radius:4px;" />
           </div>
@@ -207,6 +323,8 @@ def build_report() -> str:
         </div>
         """
         sections_html.append(card_html)
+
+    save_margin_history(margin_history)
 
     html_body = f"""<!DOCTYPE html>
 <html>
