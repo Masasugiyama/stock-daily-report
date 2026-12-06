@@ -2,8 +2,8 @@ name: Daily Stock Report
 
 on:
   schedule:
-    # UTC 22:00 = JST 翌朝 07:00
-    - cron: "0 22 * * *"
+    # UTC 21:00 = JST 翌朝 06:00
+    - cron: "0 21 * * *"
   workflow_dispatch:
 
 permissions:
