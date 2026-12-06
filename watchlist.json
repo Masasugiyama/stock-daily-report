@@ -1,11 +1,11 @@
 [
   {"ticker": "4519.T", "name": "中外製薬"},
-  {"ticker": "4475.T", "name": "ＨＥＮＮＧＥ"}
-  {"ticker": "278A.T", "name": "テラドローン"}
-  {"ticker": "3563.T", "name": "Ｆ＆ＬＣ"}
-  {"ticker": "285A.T", "name": "キオクシア"}
-  {"ticker": "9984.T", "name": "ＳＢＧ"}
-  {"ticker": "7974.T", "name": "任天堂"}
-  {"ticker": "153A.T", "name": "カウリス"}
+  {"ticker": "4475.T", "name": "ＨＥＮＮＧＥ"},
+  {"ticker": "278A.T", "name": "テラドローン"},
+  {"ticker": "3563.T", "name": "Ｆ＆ＬＣ"},
+  {"ticker": "285A.T", "name": "キオクシア"},
+  {"ticker": "9984.T", "name": "ＳＢＧ"},
+  {"ticker": "7974.T", "name": "任天堂"},
+  {"ticker": "153A.T", "name": "カウリス"},
   {"ticker": "9759.T", "name": "ＮＳＤ"}
 ]
