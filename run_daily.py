@@ -29,6 +29,8 @@ CHARTS_DIR = "charts"
 EARNINGS_SCHEDULE_FILE = "earnings_schedule.json"
 TDNET_BASE_URL = "https://www.release.tdnet.info/inbs"
 LINE_PUSH_URL = "https://api.line.me/v2/bot/message/push"
+EARNINGS_ALERT_DAYS = 7
+LINE_MAX_CHARS = 4800
 
 
 def calc_rsi(series: pd.Series, period: int = 14) -> pd.Series:
@@ -83,7 +85,11 @@ def load_earnings_schedule() -> dict[str, dict]:
         with open(EARNINGS_SCHEDULE_FILE, "r", encoding="utf-8") as f:
             data = json.load(f)
         if isinstance(data, dict):
-            return {str(k).replace(".T", "").strip(): v for k, v in data.items() if isinstance(v, dict)}
+            return {
+                str(k).replace(".T", "").strip(): v
+                for k, v in data.items()
+                if isinstance(v, dict)
+            }
     except Exception:
         pass
     return {}
@@ -107,6 +113,25 @@ def _format_dt_value(val) -> tuple[str, str]:
     except Exception:
         s = str(val).strip()
         return s[:10], ""
+
+
+def get_earnings_alert(date_str: str, alert_days: int = EARNINGS_ALERT_DAYS) -> dict:
+    """JST基準で決算発表までの日数を算出し、接近アラート情報を返す。"""
+    if not date_str:
+        return {"is_approaching": False, "days_left": None, "badge": ""}
+    try:
+        target_date = datetime.date.fromisoformat(date_str[:10])
+    except ValueError:
+        return {"is_approaching": False, "days_left": None, "badge": ""}
+
+    jst = datetime.timezone(datetime.timedelta(hours=9))
+    today = datetime.datetime.now(jst).date()
+    days_left = (target_date - today).days
+
+    if 0 <= days_left <= alert_days:
+        badge = "⚠️決算接近(当日)" if days_left == 0 else f"⚠️決算接近(あと{days_left}日)"
+        return {"is_approaching": True, "days_left": days_left, "badge": badge}
+    return {"is_approaching": False, "days_left": days_left, "badge": ""}
 
 
 def fetch_earnings_info(
@@ -150,9 +175,10 @@ def fetch_earnings_info(
         except Exception:
             pass
 
-    # TDnetの決算短信があれば時刻・日付を補足
     tdnet_earnings = [
-        d for d in disclosures if ("決算短信" in d.get("title", "") or "四半期決算" in d.get("title", ""))
+        d
+        for d in disclosures
+        if ("決算短信" in d.get("title", "") or "四半期決算" in d.get("title", ""))
     ]
     if tdnet_earnings:
         top = tdnet_earnings[0]
@@ -172,11 +198,15 @@ def fetch_earnings_info(
     else:
         label = "未定"
 
+    alert = get_earnings_alert(date_str)
     return {
         "date": date_str,
         "time": time_str,
         "label": label,
         "source": source,
+        "is_approaching": alert["is_approaching"],
+        "days_left": alert["days_left"],
+        "alert_badge": alert["badge"],
     }
 
 
@@ -370,7 +400,15 @@ def fetch_ratings(name: str, code: str, max_age_days: int = 3, limit: int = 3) -
     now_utc = datetime.datetime.now(datetime.timezone.utc)
     norm_name = _normalize_text(name).replace(" ", "")
     norm_code = _normalize_text(code)
-    rating_words = ("レーティング", "レイティング", "目標株価", "格上げ", "格下げ", "カバレッジ", "投資判断")
+    rating_words = (
+        "レーティング",
+        "レイティング",
+        "目標株価",
+        "格上げ",
+        "格下げ",
+        "カバレッジ",
+        "投資判断",
+    )
 
     items = []
     seen_titles: set[str] = set()
@@ -392,7 +430,9 @@ def fetch_ratings(name: str, code: str, max_age_days: int = 3, limit: int = 3) -
                 pass
 
         norm_title = _normalize_text(title).replace(" ", "")
-        has_stock = (norm_name and norm_name in norm_title) or (norm_code and norm_code in norm_title)
+        has_stock = (norm_name and norm_name in norm_title) or (
+            norm_code and norm_code in norm_title
+        )
         has_rating_kw = any(w in title for w in rating_words)
 
         if not (has_stock and has_rating_kw):
@@ -544,6 +584,64 @@ def format_tdnet_html(disclosures: list[dict]) -> str:
     )
 
 
+def _shorten(text: str, max_len: int) -> str:
+    text = re.sub(r"\s+", " ", text).strip()
+    if len(text) <= max_len:
+        return text
+    return text[: max_len - 1] + "…"
+
+
+def build_line_summary(entries: list[dict], max_chars: int = LINE_MAX_CHARS) -> str:
+    """14銘柄すべてが収まりやすいコンパクトなLINE要約を組み立てる。"""
+    alert_names = [
+        f"{e['name']}({e['days_left']}日)" if e["days_left"] != 0 else f"{e['name']}(本日)"
+        for e in entries
+        if e["is_approaching"]
+    ]
+    header_lines = [f"📊 日次サマリー ({len(entries)}銘柄)"]
+    if alert_names:
+        header_lines.append("🚨 決算接近: " + " / ".join(alert_names))
+
+    # 段階的に情報量を削って全銘柄を収める（1:詳細 → 2:開示/レーティング短縮 → 3:1行超圧縮）
+    for mode in (1, 2, 3):
+        blocks = list(header_lines)
+        for e in entries:
+            alert_tag = f" {e['alert_badge']}" if e["is_approaching"] else ""
+            line1 = (
+                f"{e['name']}({e['code']}) [{e['sig_short']}]{alert_tag} "
+                f"{e['close']:,.1f} ({e['day_pct']:+.1f}%)"
+            )
+            line2 = (
+                f"  1W:{e['w1_pct']} 1M:{e['m1_pct']} RSI:{e['last_rsi']:.0f} "
+                f"乖離:{e['last_div25']:+.1f}% 出来高:{e['last_vol_x']:.1f}x"
+            )
+            extras = []
+            if mode in (1, 2):
+                if e["is_approaching"] and e["earnings_label"]:
+                    extras.append(f"  決算:{e['earnings_label']}")
+                if e["tdnet_top"]:
+                    lim = 36 if mode == 1 else 22
+                    extras.append(f"  開示:{_shorten(e['tdnet_top'], lim)}")
+                if e["rating_top"]:
+                    lim = 32 if mode == 1 else 20
+                    extras.append(f"  評価:{_shorten(e['rating_top'], lim)}")
+                blocks.append("\n".join([line1, line2] + extras))
+            else:
+                compact = (
+                    f"{e['name']}{alert_tag} {e['close']:,.0f}({e['day_pct']:+.1f}%) "
+                    f"RSI{e['last_rsi']:.0f} 乖離{e['last_div25']:+.1f}%"
+                )
+                if e["tdnet_top"]:
+                    compact += f" [開:{_shorten(e['tdnet_top'], 14)}]"
+                blocks.append(compact)
+
+        text = "\n".join(blocks).strip()
+        if len(text) <= max_chars:
+            return text
+
+    return text[: max_chars - 20] + "\n…(文字数上限到達)"
+
+
 def build_report() -> tuple[str, str]:
     """(html_body, line_summary_text) を返す。"""
     os.makedirs(CHARTS_DIR, exist_ok=True)
@@ -556,7 +654,14 @@ def build_report() -> tuple[str, str]:
     tdnet_map = fetch_all_tdnet_disclosures(codes)
 
     sections_html = []
-    line_blocks = ["📊 日次 株価・適時開示サマリー"]
+    line_entries = []
+
+    sig_short_map = {
+        "利確・警戒": "警戒",
+        "押し目買い検討": "押し目",
+        "ホールド（上昇基調）": "上昇",
+        "様子見（調整・トレンド確認）": "様子見",
+    }
 
     for item in watchlist:
         ticker = item["ticker"]
@@ -569,7 +674,26 @@ def build_report() -> tuple[str, str]:
 
         if df.empty or len(df) < 30:
             sections_html.append(f"<p><b>{name} ({ticker})</b>: データ取得に失敗しました。</p>")
-            line_blocks.append(f"\n■ {name} ({code}): データ取得失敗")
+            line_entries.append(
+                {
+                    "name": name,
+                    "code": code,
+                    "sig_short": "取得失敗",
+                    "close": 0.0,
+                    "day_pct": 0.0,
+                    "w1_pct": "—",
+                    "m1_pct": "—",
+                    "last_rsi": 0.0,
+                    "last_div25": 0.0,
+                    "last_vol_x": 0.0,
+                    "is_approaching": False,
+                    "days_left": None,
+                    "alert_badge": "",
+                    "earnings_label": "",
+                    "tdnet_top": "",
+                    "rating_top": "",
+                }
+            )
             continue
 
         close = df["Close"].dropna()
@@ -630,13 +754,29 @@ def build_report() -> tuple[str, str]:
             or "<li>直近3日以内のニュースなし</li>"
         )
 
+        card_border = "#dc2626" if earnings_info["is_approaching"] else "#d1d5db"
+        card_bg = "#fff7ed" if earnings_info["is_approaching"] else "#ffffff"
+        alert_badge_html = (
+            f"<span style='background:#dc2626;color:#fff;padding:3px 10px;border-radius:12px;"
+            f"font-size:12px;font-weight:bold;margin-left:6px;'>{earnings_info['alert_badge']}</span>"
+            if earnings_info["is_approaching"]
+            else ""
+        )
+        earnings_line_style = (
+            "margin:4px 0;padding:6px 8px;background:#fef2f2;border-left:3px solid #dc2626;"
+            "font-size:12px;color:#991b1b;font-weight:bold;"
+            if earnings_info["is_approaching"]
+            else "margin:4px 0;font-size:12px;color:#0f172a;"
+        )
+
         card_html = f"""
-        <div style="border:1px solid #d1d5db;border-radius:8px;padding:14px;margin-bottom:18px;font-family:sans-serif;">
+        <div style="border:2px solid {card_border};background:{card_bg};border-radius:8px;padding:14px;margin-bottom:18px;font-family:sans-serif;">
           <div style="margin-bottom:8px;">
             <span style="font-size:16px;font-weight:bold;">■ {name} ({ticker})</span>
             <span style="background:{sig_color};color:#fff;padding:3px 10px;border-radius:12px;font-size:12px;font-weight:bold;margin-left:8px;">
               {sig_label}
             </span>
+            {alert_badge_html}
           </div>
           <p style="margin:4px 0;font-size:14px;">
             <b>終値: {last_close:,.2f}</b>（前日比: <b>{day_pct:+.2f}%</b> / 1週比: <b>{w1_pct}</b> / 1か月比: <b>{m1_pct}</b>）
@@ -646,8 +786,9 @@ def build_report() -> tuple[str, str]:
             25日線乖離: <b>{last_div25:+.2f}%</b> {arrow(div_diff)}（25日線 {last_ma25:,.1f} / 75日線 {last_ma75:,.1f}）｜
             出来高倍率: <b>{last_vol_x:.2f}x</b>
           </p>
-          <p style="margin:4px 0;font-size:12px;color:#0f172a;">
+          <p style="{earnings_line_style}">
             📅 <b>決算発表予定:</b> {earnings_info['label']}
+            {(' — ' + earnings_info['alert_badge']) if earnings_info['is_approaching'] else ''}
           </p>
           {tdnet_html}
           {ratings_html}
@@ -662,37 +803,52 @@ def build_report() -> tuple[str, str]:
         """
         sections_html.append(card_html)
 
-        block_lines = [
-            f"\n■ {name} ({code}) [{sig_label}]",
-            f"終値 {last_close:,.2f} ({day_pct:+.2f}%) / 1週 {w1_pct} / 1月 {m1_pct}",
-            f"RSI {last_rsi:.1f} / 乖離 {last_div25:+.2f}% / 出来高 {last_vol_x:.2f}x",
-            f"・決算予定: {earnings_info['label']}",
-        ]
-        if disclosures:
-            for d in disclosures[:2]:
-                block_lines.append(f"・適時開示 [{d['date']} {d['time']}]: {d['title']}")
-        else:
-            block_lines.append("・適時開示: なし")
+        line_entries.append(
+            {
+                "name": name,
+                "code": code,
+                "sig_short": sig_short_map.get(sig_label, sig_label),
+                "close": last_close,
+                "day_pct": day_pct,
+                "w1_pct": w1_pct,
+                "m1_pct": m1_pct,
+                "last_rsi": last_rsi,
+                "last_div25": last_div25,
+                "last_vol_x": last_vol_x,
+                "is_approaching": earnings_info["is_approaching"],
+                "days_left": earnings_info["days_left"],
+                "alert_badge": earnings_info["alert_badge"],
+                "earnings_label": earnings_info["label"],
+                "tdnet_top": disclosures[0]["title"] if disclosures else "",
+                "rating_top": ratings[0]["title"] if ratings else "",
+            }
+        )
 
-        if ratings:
-            for r in ratings[:2]:
-                block_lines.append(f"・レーティング: {r['title']}")
-
-        line_blocks.append("\n".join(block_lines))
+    alert_banner_html = ""
+    approaching_cards = [e for e in line_entries if e["is_approaching"]]
+    if approaching_cards:
+        items_txt = "、".join(
+            f"{e['name']}（{e['earnings_label']} / {e['alert_badge']}）"
+            for e in approaching_cards
+        )
+        alert_banner_html = (
+            "<div style='margin:0 0 16px 0;padding:10px 14px;background:#fef2f2;"
+            "border:1px solid #dc2626;border-radius:8px;font-family:sans-serif;color:#991b1b;font-size:13px;'>"
+            f"<b>🚨 決算発表が7日以内の銘柄：</b>{items_txt}"
+            "</div>"
+        )
 
     html_body = f"""<!DOCTYPE html>
 <html>
   <body style="margin:0;padding:12px;background:#ffffff;color:#111827;">
     <h2 style="font-family:sans-serif;margin-top:0;">日次 株価・チャート・適時開示・ニュースレポート</h2>
+    {alert_banner_html}
     {"".join(sections_html)}
   </body>
 </html>
 """
 
-    line_text = "\n".join(line_blocks).strip()
-    if len(line_text) > 4800:
-        line_text = line_text[:4780] + "\n…（詳細はメールをご確認ください）"
-
+    line_text = build_line_summary(line_entries)
     return html_body, line_text
 
 
