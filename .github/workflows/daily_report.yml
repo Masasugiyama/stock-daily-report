@@ -2,9 +2,18 @@ name: Daily Stock Report
 
 on:
   schedule:
-    # UTC 21:00 = JST 翌朝 06:00
-    - cron: "0 21 * * *"
+    # UTC 21:00 月〜金 = JST 翌朝 06:00 火〜土（日・月曜の朝は自動実行しない）
+    - cron: "0 21 * * 1-5"
   workflow_dispatch:
+    inputs:
+      force_send:
+        description: "日曜・月曜でもテスト送信・出力する（true で有効）"
+        required: false
+        default: "false"
+        type: choice
+        options:
+          - "false"
+          - "true"
 
 permissions:
   contents: write
@@ -28,7 +37,9 @@ jobs:
           pip install -r requirements.txt
 
       - name: Run daily report script
+        id: report
         env:
+          FORCE_SEND: ${{ inputs.force_send == 'true' && '1' || '0' }}
           SMTP_HOST: ${{ secrets.SMTP_HOST }}
           SMTP_PORT: ${{ secrets.SMTP_PORT }}
           SMTP_USER: ${{ secrets.SMTP_USER }}
@@ -36,9 +47,17 @@ jobs:
           NOTIFY_TO: ${{ secrets.NOTIFY_TO }}
           LINE_CHANNEL_ACCESS_TOKEN: ${{ secrets.LINE_CHANNEL_ACCESS_TOKEN }}
           LINE_USER_ID: ${{ secrets.LINE_USER_ID }}
-        run: python run_daily.py
+        run: |
+          set -o pipefail
+          python -u run_daily.py | tee report.log
+          if grep -q "\[SKIP\]" report.log; then
+            echo "skipped=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skipped=false" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Commit updated charts
+        if: steps.report.outputs.skipped != 'true'
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -48,3 +67,4 @@ jobs:
             git pull --rebase origin main
             git push
           fi
+          
