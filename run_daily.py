@@ -53,6 +53,25 @@ def arrow(diff: float) -> str:
     return "→"
 
 
+def format_rsi_html(rsi_val: float, rsi_diff: float | None = None, compact: bool = False) -> str:
+    """RSI(14) が 70超なら濃い赤字、30未満なら濃い青字で返す。"""
+    if pd.isna(rsi_val):
+        return "<b>—</b>"
+
+    if rsi_val > 70.0:
+        color = "#991b1b"  # 濃い赤（買われすぎ・警戒）
+    elif rsi_val < 30.0:
+        color = "#1e3a8a"  # 濃い青（売られすぎ・反発警戒）
+    else:
+        color = "#111827"  # 通常
+
+    if compact:
+        return f"<span style='color:{color};font-weight:bold;'>RSI {rsi_val:.0f}</span>"
+
+    diff_txt = "" if rsi_diff is None or pd.isna(rsi_diff) else f" {arrow(rsi_diff)}（前日差 {rsi_diff:+.1f}）"
+    return f"<span style='color:{color};font-weight:bold;'>{rsi_val:.1f}</span>{diff_txt}"
+
+
 def judge_signal(close: float, ma25: float, ma75: float, rsi: float) -> tuple[str, str]:
     div25 = ((close - ma25) / ma25) * 100 if pd.notna(ma25) and ma25 else 0.0
     uptrend = pd.notna(ma25) and pd.notna(ma75) and (ma25 >= ma75)
@@ -143,9 +162,9 @@ def fetch_earnings_info(
     """
     決算発表日・時刻を返す。
     優先順位:
-      1. earnings_schedule.json の登録値
-      2. yfinance Ticker.calendar
-      3. TDnetの決算短信開示（実績・当日/前営業日）
+1. earnings_schedule.json の登録値
+2. yfinance Ticker.calendar
+3. TDnetの決算短信開示（実績・当日/前営業日）
     """
     manual = schedule_map.get(code) or schedule_map.get(ticker) or {}
     date_str = str(manual.get("date", "")).strip()
@@ -632,10 +651,11 @@ def build_highlights_html(entries: list[dict]) -> str:
     rows = []
     for e in highlights:
         reasons = " / ".join(e["highlight_reasons"])
+        rsi_html = format_rsi_html(e["last_rsi"], compact=True)
         rows.append(
             f"<li style='margin:4px 0;'><b>{e['name']} ({e['code']})</b> — "
             f"<span style='color:#b91c1c;font-weight:bold;'>{reasons}</span> "
-            f"<small>(終値 {e['close']:,.1f}, RSI {e['last_rsi']:.0f}, 出来高 {e['last_vol_x']:.1f}x)</small></li>"
+            f"<small>(終値 {e['close']:,.1f}, {rsi_html}, 出来高 {e['last_vol_x']:.1f}x)</small></li>"
         )
 
     return (
@@ -853,7 +873,7 @@ def build_report() -> tuple[str, str]:
             <b>終値: {last_close:,.2f}</b>（前日比: <b>{day_pct:+.2f}%</b> / 1週比: <b>{w1_pct}</b> / 1か月比: <b>{m1_pct}</b>）
           </p>
           <p style="margin:4px 0;font-size:13px;color:#374151;">
-            RSI(14): <b>{last_rsi:.1f}</b> {arrow(rsi_diff)}（前日差 {rsi_diff:+.1f}）｜
+            RSI(14): {format_rsi_html(last_rsi, rsi_diff)}｜
             25日線乖離: <b>{last_div25:+.2f}%</b> {arrow(div_diff)}（25日線 {last_ma25:,.1f} / 75日線 {last_ma75:,.1f}）｜
             出来高倍率: <b>{last_vol_x:.2f}x</b>
           </p>
@@ -963,7 +983,23 @@ def send_line(text: str) -> None:
         print(f"[LINE] 送信エラー（スキップ）: {e}")
 
 
+def is_jst_skip_day() -> bool:
+    """JST基準で日曜(6)または月曜(0)なら True。土曜(5)は False（送信する）。"""
+    jst = datetime.timezone(datetime.timedelta(hours=9))
+    weekday = datetime.datetime.now(jst).weekday()
+    return weekday in (0, 6)
+
+
 def main() -> None:
+    force_send = os.environ.get("FORCE_SEND", "").strip() == "1"
+
+    if is_jst_skip_day() and not force_send:
+        print("[SKIP] JST日曜・月曜のため送信しません。")
+        return
+
+    if force_send:
+        print("[FORCE] 手動テストのため曜日スキップを解除して送信します。")
+
     html_body, line_text = build_report()
     send_email("日次 株価・チャート・適時開示・ニュースレポート", html_body)
     send_line(line_text)
