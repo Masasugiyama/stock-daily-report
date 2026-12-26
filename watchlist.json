@@ -1,11 +1,16 @@
 [
   {"ticker": "4519.T", "name": "中外製薬"},
-  {"ticker": "4475.T", "name": "ＨＥＮＮＧＥ"},
+  {"ticker": "7201.T", "name": "日産自動車"},
   {"ticker": "278A.T", "name": "テラドローン"},
   {"ticker": "3563.T", "name": "Ｆ＆ＬＣ"},
-  {"ticker": "285A.T", "name": "キオクシア"},
-  {"ticker": "9984.T", "name": "ＳＢＧ"},
-  {"ticker": "7974.T", "name": "任天堂"},
   {"ticker": "153A.T", "name": "カウリス"},
-  {"ticker": "9759.T", "name": "ＮＳＤ"}
+  {"ticker": "6954.T", "name": "ファナック"},
+  {"ticker": "7974.T", "name": "任天堂"},
+  {"ticker": "8267.T", "name": "イオン"},
+  {"ticker": "9759.T", "name": "ＮＳＤ"},
+  {"ticker": "8035.T", "name": "東京エレクトロン"},
+  {"ticker": "2492.T", "name": "インフォマート"},
+  {"ticker": "8766.T", "name": "東京海上"},
+  {"ticker": "4755.T", "name": "楽天"},
+  {"ticker": "4493.T", "name": "サイバーセキュリティクラウド"},
 ]
