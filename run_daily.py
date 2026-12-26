@@ -26,6 +26,7 @@ REPO_OWNER = "Masasugiyama"
 REPO_NAME = "stock-daily-report"
 BRANCH = "main"
 CHARTS_DIR = "charts"
+EARNINGS_SCHEDULE_FILE = "earnings_schedule.json"
 TDNET_BASE_URL = "https://www.release.tdnet.info/inbs"
 LINE_PUSH_URL = "https://api.line.me/v2/bot/message/push"
 
@@ -74,12 +75,116 @@ def pct_change_lookback(close_series: pd.Series, days: int) -> str:
     return f"{pct:+.2f}%"
 
 
+def load_earnings_schedule() -> dict[str, dict]:
+    """任意の手動/半自動スケジュール（earnings_schedule.json）を読み込む。"""
+    if not os.path.exists(EARNINGS_SCHEDULE_FILE):
+        return {}
+    try:
+        with open(EARNINGS_SCHEDULE_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            return {str(k).replace(".T", "").strip(): v for k, v in data.items() if isinstance(v, dict)}
+    except Exception:
+        pass
+    return {}
+
+
+def _format_dt_value(val) -> tuple[str, str]:
+    """日付・日時オブジェクトから (YYYY-MM-DD, HH:MM or '') を抽出する。"""
+    if val is None:
+        return "", ""
+    if isinstance(val, (list, tuple)) and val:
+        val = val[0]
+    try:
+        ts = pd.Timestamp(val)
+        if pd.isna(ts):
+            return "", ""
+        date_str = ts.strftime("%Y-%m-%d")
+        time_str = ""
+        if getattr(ts, "hour", 0) != 0 or getattr(ts, "minute", 0) != 0:
+            time_str = ts.strftime("%H:%M")
+        return date_str, time_str
+    except Exception:
+        s = str(val).strip()
+        return s[:10], ""
+
+
+def fetch_earnings_info(
+    ticker: str,
+    code: str,
+    schedule_map: dict[str, dict],
+    disclosures: list[dict],
+) -> dict:
+    """
+    決算発表日・時刻を返す。
+    優先順位:
+      1. earnings_schedule.json の登録値
+      2. yfinance Ticker.calendar
+      3. TDnetの決算短信開示（実績・当日/前営業日）
+    """
+    manual = schedule_map.get(code) or schedule_map.get(ticker) or {}
+    date_str = str(manual.get("date", "")).strip()
+    time_str = str(manual.get("time", "")).strip()
+    source = "manual" if (date_str or time_str) else ""
+
+    if not date_str:
+        try:
+            tk = yf.Ticker(ticker)
+            cal = tk.calendar
+            if isinstance(cal, dict):
+                raw_dates = cal.get("Earnings Date") or cal.get("earningsDate")
+                d_s, t_s = _format_dt_value(raw_dates)
+                if d_s:
+                    date_str = d_s
+                    if not time_str and t_s:
+                        time_str = t_s
+                    source = "yfinance"
+            elif isinstance(cal, pd.DataFrame) and not cal.empty:
+                if "Earnings Date" in cal.index:
+                    d_s, t_s = _format_dt_value(cal.loc["Earnings Date"].iloc[0])
+                    if d_s:
+                        date_str = d_s
+                        if not time_str and t_s:
+                            time_str = t_s
+                        source = "yfinance"
+        except Exception:
+            pass
+
+    # TDnetの決算短信があれば時刻・日付を補足
+    tdnet_earnings = [
+        d for d in disclosures if ("決算短信" in d.get("title", "") or "四半期決算" in d.get("title", ""))
+    ]
+    if tdnet_earnings:
+        top = tdnet_earnings[0]
+        if not time_str and top.get("time"):
+            time_str = f"{top['time']}（TDnet開示）"
+        if not date_str and top.get("date"):
+            date_str = top["date"]
+        if not source:
+            source = "tdnet"
+
+    if date_str and time_str:
+        label = f"{date_str} {time_str}"
+    elif date_str:
+        label = f"{date_str}（時刻未定）"
+    elif time_str:
+        label = time_str
+    else:
+        label = "未定"
+
+    return {
+        "date": date_str,
+        "time": time_str,
+        "label": label,
+        "source": source,
+    }
+
+
 def _target_tdnet_dates() -> list[str]:
     """JST基準でチェック対象日（前営業日・当日）の YYYYMMDD リストを返す。"""
     jst = datetime.timezone(datetime.timedelta(hours=9))
     today = datetime.datetime.now(jst).date()
 
-    # 月曜(0)なら3日前の金曜、それ以外は1日前
     prev_delta = 3 if today.weekday() == 0 else 1
     prev_day = today - datetime.timedelta(days=prev_delta)
 
@@ -342,7 +447,6 @@ def make_chart_png(ticker: str, name: str, df: pd.DataFrame) -> bytes:
     )
     plt.rcParams["font.sans-serif"] = "DejaVu Sans"
 
-    # ローソク足描画（陽線：赤 / 陰線：青）
     body_width = 0.58
     for idx, (_, row) in enumerate(sub.iterrows()):
         o = float(row["Open"])
@@ -353,10 +457,8 @@ def make_chart_png(ticker: str, name: str, df: pd.DataFrame) -> bytes:
         is_up = c >= o
         color = "#dc2626" if is_up else "#2563eb"
 
-        # ヒゲ（高値〜安値）
         ax1.vlines(idx, l, h, color=color, linewidth=1.0, zorder=2)
 
-        # 実体（始値〜終値）
         body_bottom = min(o, c)
         body_height = abs(c - o)
         if body_height == 0:
@@ -381,11 +483,9 @@ def make_chart_png(ticker: str, name: str, df: pd.DataFrame) -> bytes:
             )
             ax1.add_patch(rect)
 
-    # 移動平均線（MA25 / MA75）
     ax1.plot(x, sub["MA25"].to_numpy(), label="MA25", linewidth=1.2, linestyle="--", color="#0ea5e9", zorder=4)
     ax1.plot(x, sub["MA75"].to_numpy(), label="MA75", linewidth=1.2, linestyle=":", color="#d97706", zorder=4)
 
-    # 凡例用ダミー
     ax1.plot([], [], color="#dc2626", linewidth=4, label="Bull (Close>=Open)")
     ax1.plot([], [], color="#2563eb", linewidth=4, label="Bear (Close<Open)")
 
@@ -393,14 +493,12 @@ def make_chart_png(ticker: str, name: str, df: pd.DataFrame) -> bytes:
     ax1.legend(loc="upper left", fontsize=7.5, ncol=2)
     ax1.grid(True, alpha=0.3)
 
-    # 下段：RSI(14)
     ax2.plot(x, sub["RSI"].to_numpy(), label="RSI(14)", linewidth=1.3, color="#7c3aed")
     ax2.axhline(70, color="#dc2626", linestyle="--", linewidth=0.8, alpha=0.7)
     ax2.axhline(30, color="#059669", linestyle="--", linewidth=0.8, alpha=0.7)
     ax2.set_ylim(0, 100)
     ax2.grid(True, alpha=0.3)
 
-    # X軸の日付目盛り
     tick_step = max(1, len(sub) // 6)
     tick_positions = list(range(0, len(sub), tick_step))
     if (len(sub) - 1) not in tick_positions:
@@ -453,6 +551,7 @@ def build_report() -> tuple[str, str]:
     with open("watchlist.json", "r", encoding="utf-8") as f:
         watchlist = json.load(f)
 
+    schedule_map = load_earnings_schedule()
     codes = [item.get("code", item["ticker"].replace(".T", "")) for item in watchlist]
     tdnet_map = fetch_all_tdnet_disclosures(codes)
 
@@ -517,6 +616,8 @@ def build_report() -> tuple[str, str]:
         disclosures = tdnet_map.get(code, [])
         tdnet_html = format_tdnet_html(disclosures)
 
+        earnings_info = fetch_earnings_info(ticker, code, schedule_map, disclosures)
+
         ratings = fetch_ratings(name, code, max_age_days=3, limit=3)
         ratings_html = format_ratings_html(ratings)
 
@@ -545,6 +646,9 @@ def build_report() -> tuple[str, str]:
             25日線乖離: <b>{last_div25:+.2f}%</b> {arrow(div_diff)}（25日線 {last_ma25:,.1f} / 75日線 {last_ma75:,.1f}）｜
             出来高倍率: <b>{last_vol_x:.2f}x</b>
           </p>
+          <p style="margin:4px 0;font-size:12px;color:#0f172a;">
+            📅 <b>決算発表予定:</b> {earnings_info['label']}
+          </p>
           {tdnet_html}
           {ratings_html}
           <div style="margin:12px 0;">
@@ -562,6 +666,7 @@ def build_report() -> tuple[str, str]:
             f"\n■ {name} ({code}) [{sig_label}]",
             f"終値 {last_close:,.2f} ({day_pct:+.2f}%) / 1週 {w1_pct} / 1月 {m1_pct}",
             f"RSI {last_rsi:.1f} / 乖離 {last_div25:+.2f}% / 出来高 {last_vol_x:.2f}x",
+            f"・決算予定: {earnings_info['label']}",
         ]
         if disclosures:
             for d in disclosures[:2]:
